@@ -240,8 +240,39 @@ class MuseBrowser:
     def _replies(self):
         return self.page.locator(self.cfg.selectors["reply"])
 
+    # Walks the DOM and keeps raw text. innerText collapses spaces, which destroys indentation
+    # in code shown in a reply; text inside <pre>/<code> is taken exactly as written.
+    REPLY_TEXT_JS = r"""
+    els => els.map(root => {
+      const BLOCK = new Set(['P','DIV','LI','BR','PRE','H1','H2','H3','H4','H5','H6','TR','UL','OL','BLOCKQUOTE']);
+      let out = '';
+      // A language label ("html", "python") shown above a code block is UI, not content.
+      const LABEL = /^\s*[A-Za-z0-9+#.-]{1,20}\s*$/;
+      const isLabel = (n) => {
+        const next = n.nextSibling;
+        return next && next.nodeType === 1 && next.tagName === 'PRE' && LABEL.test(n.textContent || '');
+      };
+      const walk = (n, inCode) => {
+        if (!inCode && n.nodeType !== 1 && isLabel(n)) return;
+        if (n.nodeType === 3) { out += n.nodeValue; return; }
+        if (n.nodeType !== 1) return;
+        const tag = n.tagName;
+        if (['BUTTON','SCRIPT','STYLE','SVG'].includes(tag)) return;
+        if (!inCode && n.children.length <= 2 && isLabel(n)) return;
+        if (tag === 'BR') { out += '\n'; return; }
+        const code = inCode || tag === 'PRE' || tag === 'CODE';
+        const block = BLOCK.has(tag) && !code;
+        if (block && out && !out.endsWith('\n')) out += '\n';
+        for (const c of n.childNodes) walk(c, code);
+        if (block && !out.endsWith('\n')) out += '\n';
+      };
+      walk(root, false);
+      return out.replace(/\n+$/, '');
+    })
+    """
+
     def _reply_texts(self) -> list[str]:
-        return [t.strip() for t in self._replies().all_inner_texts()]
+        return self._replies().evaluate_all(self.REPLY_TEXT_JS)
 
     @staticmethod
     def _is_echo(text: str, prompt: str) -> bool:

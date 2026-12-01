@@ -100,6 +100,8 @@ after them. The results come back in the next message.
 Rules:
 - Paths are relative to the project root. No absolute paths and no "..".
 - "write" replaces the whole file. Read the file first, then send the full new content.
+- Put the content of "write" inside one fenced code block with the language name, for example
+  ```html ... ```, so indentation is kept exactly.
 - Allowed tools: {ops}.
 - When the task is finished, reply normally with no tool tags.
 [End of project tools]
@@ -125,6 +127,15 @@ def protocol_text(allowed_ops: frozenset, folder: str = "") -> str:
 PROTOCOL_MARKERS = ("[Project tools]", "[End of project tools]", "[Tool results]")
 
 
+FENCE_RE = re.compile(r"^```[^\n`]*\n(.*)\n```$", re.DOTALL)
+
+
+def _strip_code_fence(body: str) -> str:
+    """Remove one ```lang ... ``` wrapper. Code inside a fence keeps its indentation."""
+    match = FENCE_RE.match(body.strip("\n"))
+    return match.group(1) if match else body
+
+
 def parse_tool_calls(text: str) -> list[ToolCall]:
     # A reply that quotes the protocol or our results is an echo, not a request to act.
     if any(marker in (text or "") for marker in PROTOCOL_MARKERS):
@@ -139,6 +150,7 @@ def parse_tool_calls(text: str) -> list[ToolCall]:
                 body = body[1:]
             if body.endswith("\n"):
                 body = body[:-1]
+            body = _strip_code_fence(body)
         calls.append(ToolCall(name=name, attrs=attrs, body=body))
     return calls
 
