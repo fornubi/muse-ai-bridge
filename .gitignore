@@ -1,0 +1,11 @@
+.env
+env/
+profile/
+probe.html
+selectors.json
+projects.json
+projects.tmp
+__pycache__/
+*.pyc
+
+test_*
