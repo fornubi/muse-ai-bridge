@@ -78,6 +78,7 @@ export interface BridgeConfig {
   reply_timeout: number
   settle_seconds: number
   headless: boolean
+  browser_path: string
   selectors: Record<string, string>
   selector_names: string[]
   identity_instruction: string

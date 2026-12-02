@@ -127,7 +127,7 @@ browser login sessions stay in `profile/` / `profiles/<id>/`.
   across restarts); `requests_total` / `errors_total` in `/api/status`
   still reset per restart.
 - Non-secret config (`chat_url`, `model_name`, `reply_timeout`,
-  `settle_seconds`, `headless`) is seeded into the `config` table from
+  `settle_seconds`, `headless`, `browser_path`) is seeded into the `config` table from
   `.env` on first start; afterwards the DB is the runtime source, so a
   later `.env` edit to one of these keys does not override the stored
   value (delete that row in `bridge.db` to re-seed it).
@@ -135,6 +135,11 @@ browser login sessions stay in `profile/` / `profiles/<id>/`.
   table, edited on the Config page) is merged into the prompt sent on a
   project's first turn, so muse.ai answers as that identity; it is never
   stored as a chat message. Empty disables it.
+- The browser executable (`browser_path` in the `config` table, edited on
+  the Config page or via `BROWSER_PATH` in `.env`) picks which Chromium
+  browser to launch — Chrome, Brave, or Edge. Empty means auto-detection
+  (Edge on this machine). It takes effect on restart, and switching
+  browsers means logging in again once in the new browser's profile.
 
 ## Multiple accounts (multi-akun muse.ai)
 
@@ -300,6 +305,7 @@ bridge at folders you are comfortable sharing that way.
 | `REPLY_TIMEOUT` | `180` | Seconds to wait for a reply to start. |
 | `SETTLE_SECONDS` | `2.5` | Seconds of unchanged text before a reply counts as done. |
 | `PROFILE_DIR` | `profile` | Browser profile for `login` / `probe`. `serve` follows the active account in `accounts.json` instead. |
+| `BROWSER_PATH` | empty (auto-detect) | Path to the browser executable (Chrome, Brave, or Edge). Empty means auto-detection. Takes effect on restart; switching browsers means logging in again once in the new browser's profile. |
 
 ## Test
 

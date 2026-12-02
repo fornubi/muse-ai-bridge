@@ -25,8 +25,8 @@ use crate::browser::{
     AskReply, Attachment, BrowserClient, BrowserError, MediaItem, MuseBrowser, ProbeReport,
 };
 use crate::config::{
-    Config, DEFAULT_IDENTITY_INSTRUCTION, DEFAULT_PROJECT, IDENTITY_CONFIG_KEY, MAXIMUM_BODY_BYTES,
-    MAXIMUM_SELECTOR_CHARS, default_selectors,
+    BROWSER_PATH_CONFIG_KEY, Config, DEFAULT_IDENTITY_INSTRUCTION, DEFAULT_PROJECT,
+    IDENTITY_CONFIG_KEY, MAXIMUM_BODY_BYTES, MAXIMUM_SELECTOR_CHARS, default_selectors,
 };
 use crate::db::{
     Database, LogEntry, MAXIMUM_STORED_MEDIA_CHARS, media_to_json, thread_uuid_of_url,
@@ -766,6 +766,10 @@ async fn config_json(state: &ApplicationState) -> Value {
         "reply_timeout": state.configuration.reply_timeout,
         "settle_seconds": state.configuration.settle_seconds,
         "headless": state.configuration.headless,
+        "browser_path": state
+            .database
+            .config_get(BROWSER_PATH_CONFIG_KEY)
+            .unwrap_or_default(),
         "selectors": selectors,
         "selector_names": selector_names,
         "identity_instruction": effective_identity_instruction(&state.database).unwrap_or_default(),
@@ -784,11 +788,16 @@ async fn api_config(State(state): State<ApplicationState>, headers: HeaderMap) -
 struct ConfigUpdate {
     #[serde(default)]
     identity_instruction: Option<String>,
+    #[serde(default)]
+    browser_path: Option<String>,
 }
 
 /// `PUT /api/config` — update stored config. Only the fields present in
 /// the body change; an empty `identity_instruction` disables the identity
-/// feature. Returns the full config, like `GET /api/config`.
+/// feature, and an empty `browser_path` restores auto-detection. A stored
+/// `browser_path` only takes effect after the server restarts, and a path
+/// that does not exist is rejected here. Returns the full config, like
+/// `GET /api/config`.
 async fn api_put_config(
     State(state): State<ApplicationState>,
     headers: HeaderMap,
@@ -799,6 +808,22 @@ async fn api_put_config(
     }
     if let Some(text) = payload.identity_instruction {
         if let Err(error) = state.database.config_set(IDENTITY_CONFIG_KEY, text.trim()) {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, error, "server_error");
+        }
+    }
+    if let Some(browser_path) = payload.browser_path {
+        let browser_path = browser_path.trim();
+        if !browser_path.is_empty() && !Path::new(browser_path).is_file() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("Browser executable not found: {browser_path}"),
+                "invalid_request_error",
+            );
+        }
+        if let Err(error) = state
+            .database
+            .config_set(BROWSER_PATH_CONFIG_KEY, browser_path)
+        {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, error, "server_error");
         }
     }
@@ -1907,6 +1932,7 @@ mod tests {
             port: 8787,
             chat_url: "https://muse.ai/".to_string(),
             profile_dir: directory.join("profile"),
+            browser_path: None,
             headless: true,
             reply_timeout: 10.0,
             settle_seconds: 1.0,
@@ -1960,6 +1986,94 @@ mod tests {
             .message_insert("p1", None, "user", "halo", None, None)
             .unwrap();
         assert_eq!(first_turn_identity(&database, "p1"), None);
+    }
+
+    #[tokio::test]
+    async fn config_browser_path_round_trips_through_put_and_get() {
+        let directory = tempdir().unwrap();
+        let application = test_application(directory.path());
+        let key = format!("Bearer {TEST_API_KEY}");
+
+        // Unset by default: the stored value is empty.
+        let response = application
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config")
+                    .header("authorization", key.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["browser_path"].as_str(), Some(""));
+
+        // A path that does not exist is rejected with 400.
+        let response = application
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/config")
+                    .header("authorization", key.clone())
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"browser_path":"C:\\tidak-ada\\chrome.exe"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // An existing file is stored and echoed back by GET.
+        let executable = directory.path().join("chrome.exe");
+        std::fs::write(&executable, b"").unwrap();
+        let body = serde_json::to_string(&serde_json::json!({
+            "browser_path": executable.to_str().unwrap(),
+        }))
+        .unwrap();
+        let response = application
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/config")
+                    .header("authorization", key.clone())
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            json["browser_path"].as_str(),
+            Some(executable.to_str().unwrap())
+        );
+
+        // Clearing it restores the empty (auto-detect) value.
+        let response = application
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/config")
+                    .header("authorization", key)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"browser_path":""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["browser_path"].as_str(), Some(""));
     }
 
     #[test]

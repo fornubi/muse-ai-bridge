@@ -12,6 +12,7 @@ const probeResult = ref<BridgeProbe | null>(null)
 const probing = ref(false)
 const identityText = ref('')
 const identityDefault = ref('')
+const browserPath = ref('')
 
 async function loadConfig() {
   try {
@@ -20,6 +21,7 @@ async function loadConfig() {
     selectorValues.value = { ...cfg.selectors }
     identityText.value = cfg.identity_instruction ?? ''
     identityDefault.value = cfg.identity_instruction_default ?? ''
+    browserPath.value = cfg.browser_path ?? ''
     banner.value = null
   } catch (error) {
     banner.value = { kind: 'error', text: `Gagal memuat config: ${(error as Error).message}` }
@@ -53,6 +55,16 @@ async function saveIdentity() {
     banner.value = { kind: 'success', text: 'Identitas disimpan. Berlaku untuk thread baru.' }
   } catch (error) {
     banner.value = { kind: 'error', text: `Gagal menyimpan identitas: ${(error as Error).message}` }
+  }
+}
+
+async function saveBrowser() {
+  try {
+    const cfg = await bridgeFetch<BridgeConfig>('/api/config', { method: 'PUT', body: { browser_path: browserPath.value } })
+    browserPath.value = cfg.browser_path ?? ''
+    banner.value = { kind: 'success', text: 'Browser disimpan. Berlaku setelah server di-restart.' }
+  } catch (error) {
+    banner.value = { kind: 'error', text: `Gagal menyimpan browser: ${(error as Error).message}` }
   }
 }
 
@@ -142,6 +154,23 @@ onMounted(() => {
           </div>
           <p class="text-xs text-muted mt-3">
             Instruksi ini otomatis dikirim sebagai pesan pertama saat sebuah project memulai thread baru, supaya muse.ai menjawab sebagai identitas di atas. Kosongkan untuk menonaktifkan.
+          </p>
+        </UCard>
+
+        <UCard>
+          <template #header>
+            <span class="text-sm font-medium">Browser</span>
+          </template>
+          <UInput
+            v-model="browserPath"
+            placeholder="C:\Program Files\Google\Chrome\Application\chrome.exe"
+            class="w-full font-mono"
+          />
+          <div class="flex gap-2 flex-wrap mt-3">
+            <UButton label="Simpan browser" color="primary" @click="saveBrowser" />
+          </div>
+          <p class="text-xs text-muted mt-3">
+            Path lengkap ke executable browser Chromium (Chrome, Brave, atau Edge). Kosongkan untuk memakai discovery otomatis. Berlaku setelah server di-restart; ganti browser berarti login ulang sekali di profil browser baru.
           </p>
         </UCard>
 

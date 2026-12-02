@@ -373,6 +373,16 @@ impl MuseBrowser {
             .user_data_dir(&self.configuration.profile_dir)
             .window_size(1280, 900);
 
+        if let Some(executable) = &self.configuration.browser_path {
+            if !executable.is_file() {
+                return Err(format!(
+                    "Browser executable not found: {}",
+                    executable.display()
+                ));
+            }
+            builder = builder.chrome_executable(executable);
+        }
+
         if !headless {
             builder = builder.with_head();
         }
@@ -381,8 +391,14 @@ impl MuseBrowser {
             .build()
             .map_err(|error| format!("BrowserConfig error: {error}"))?;
 
+        let executable_description = self
+            .configuration
+            .browser_path
+            .as_ref()
+            .map(|executable| format!(", executable={}", executable.display()))
+            .unwrap_or_default();
         eprintln!(
-            "Launching Chromium (headless={headless}, profile={})...",
+            "Launching Chromium (headless={headless}{executable_description}, profile={})...",
             self.configuration.profile_dir.display()
         );
         let (browser, mut handler) =
@@ -1323,6 +1339,44 @@ mod tests {
     fn busy_error_carries_its_message() {
         let error = BrowserError::Busy("Browser is busy with a chat request.".to_string());
         assert_eq!(error.to_string(), "Browser is busy with a chat request.");
+    }
+
+    #[tokio::test]
+    async fn open_rejects_missing_browser_executable() {
+        use tempfile::tempdir;
+
+        let directory = tempdir().unwrap();
+        let database = std::sync::Arc::new(
+            crate::db::Database::open(&directory.path().join("bridge.db"), directory.path())
+                .unwrap(),
+        );
+        let store = std::sync::Arc::new(crate::store::ProjectStore::new(std::sync::Arc::clone(
+            &database,
+        )));
+        let configuration = crate::config::Config {
+            bridge_key: "test-key".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 8787,
+            chat_url: "https://muse.ai/".to_string(),
+            profile_dir: directory.path().join("profile"),
+            browser_path: Some(directory.path().join("tidak-ada").join("chrome.exe")),
+            headless: true,
+            reply_timeout: 10.0,
+            settle_seconds: 1.0,
+            model_name: "muse".to_string(),
+            selectors: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::config::default_selectors(),
+            )),
+            files_root: String::new(),
+            file_operations: std::collections::BTreeSet::new(),
+            maximum_tool_steps: 8,
+        };
+        let mut browser = MuseBrowser::new(configuration, store, directory.path().to_path_buf());
+        let error = browser.open(None).await.unwrap_err();
+        assert!(
+            error.contains("Browser executable not found"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

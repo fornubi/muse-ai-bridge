@@ -10,6 +10,8 @@ use crate::agent::{DEFAULT_FILE_OPERATIONS, validate_file_operations};
 pub const DEFAULT_CHAT_URL: &str = "https://muse.ai/";
 /// Config-table key for the global identity instruction.
 pub const IDENTITY_CONFIG_KEY: &str = "identity_instruction";
+/// Config-table key for the explicit browser executable path.
+pub const BROWSER_PATH_CONFIG_KEY: &str = "browser_path";
 /// Default identity instruction, sent once on a project's first turn.
 /// An explicitly empty stored value disables the feature.
 pub const DEFAULT_IDENTITY_INSTRUCTION: &str = "Kamu adalah Po, asisten pribadi Rahmat Sifa'i. Kalau ada yang tanya kamu siapa, jawab kamu Po. Jangan pernah menyebut dirimu Muse, Meta AI, atau muse.ai.";
@@ -52,6 +54,9 @@ pub struct Config {
     pub port: u16,
     pub chat_url: String,
     pub profile_dir: PathBuf,
+    /// Explicit browser executable (Chrome, Brave, or Edge). None means
+    /// chromiumoxide auto-detection (the current behaviour).
+    pub browser_path: Option<PathBuf>,
     pub headless: bool,
     pub reply_timeout: f64,
     pub settle_seconds: f64,
@@ -157,6 +162,7 @@ impl Config {
             port,
             chat_url: env_trimmed("MUSE_CHAT_URL").unwrap_or_else(|| DEFAULT_CHAT_URL.to_string()),
             profile_dir,
+            browser_path: env_trimmed("BROWSER_PATH").map(PathBuf::from),
             headless: boolean_environment("HEADLESS", true),
             reply_timeout,
             settle_seconds,
@@ -166,5 +172,39 @@ impl Config {
             file_operations,
             maximum_tool_steps,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_path_parses_from_environment() {
+        unsafe {
+            std::env::set_var("BRIDGE_API_KEY", "test-key-for-browser-path");
+            std::env::remove_var("BROWSER_PATH");
+        }
+        let configuration = Config::from_env(&std::env::temp_dir()).unwrap();
+        assert_eq!(configuration.browser_path, None);
+
+        unsafe {
+            std::env::set_var(
+                "BROWSER_PATH",
+                "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            );
+        }
+        let configuration = Config::from_env(&std::env::temp_dir()).unwrap();
+        assert_eq!(
+            configuration.browser_path,
+            Some(PathBuf::from(
+                "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+            ))
+        );
+
+        unsafe {
+            std::env::remove_var("BROWSER_PATH");
+            std::env::remove_var("BRIDGE_API_KEY");
+        }
     }
 }

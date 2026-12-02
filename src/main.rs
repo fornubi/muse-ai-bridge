@@ -78,6 +78,14 @@ fn open_db_and_apply_config(
                 "0".to_string()
             },
         ),
+        (
+            "browser_path",
+            configuration
+                .browser_path
+                .as_ref()
+                .map(|browser_path| browser_path.display().to_string())
+                .unwrap_or_default(),
+        ),
     ]);
     if let Some(value) = database.config_get("chat_url") {
         configuration.chat_url = value;
@@ -100,6 +108,13 @@ fn open_db_and_apply_config(
     if let Some(value) = database.config_get("headless") {
         configuration.headless =
             matches!(value.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    }
+    if let Some(value) = database.config_get("browser_path") {
+        if value.is_empty() {
+            configuration.browser_path = None;
+        } else {
+            configuration.browser_path = Some(PathBuf::from(value));
+        }
     }
     configuration.selectors = Arc::new(RwLock::new(database.selectors_all()));
     Ok(database)
