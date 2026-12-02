@@ -325,7 +325,7 @@ defineShortcuts({
                 />
               </div>
             </template>
-            <button type="button" class="flex items-center gap-2 p-1.5 rounded-lg hover:bg-accented transition-all text-left select-none cursor-pointer focus:outline-none" :class="collapsed ? 'justify-center size-10' : 'w-full justify-between pr-3'">
+            <button type="button" class="flex items-center gap-2 p-1.5 rounded-lg hover:bg-accented transition-all text-left select-none cursor-pointer focus:outline-none" :class="collapsed ? 'justify-center size-10' : 'w-full justify-between px-3'">
               <UAvatar :text="initials" size="sm" class="shrink-0" />
               <div v-if="!collapsed" class="flex flex-col min-w-0 flex-1 leading-tight">
                 <span class="text-xs font-semibold truncate">{{ activeAccount?.name ?? 'Belum ada akun' }}</span>
