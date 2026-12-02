@@ -929,16 +929,6 @@ Check the new_chat selector on the Config page, then probe."
         self.isolation_warning = None;
     }
 
-    pub async fn ask(
-        &mut self,
-        prompt: &str,
-        project: &str,
-        attachments: &[Attachment],
-    ) -> Result<AskReply, BrowserError> {
-        self.ask_with_progress(prompt, project, attachments, None)
-            .await
-    }
-
     /// Same as `ask`, but the combined fresh reply text is also sent on
     /// `progress` (full text so far, whenever it changes) while muse.ai
     /// types, so the caller can stream it live. Sends are best effort:
