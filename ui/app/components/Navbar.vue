@@ -9,7 +9,7 @@ onMounted(() => {
 
 <template>
   <UDashboardNavbar
-    class="absolute top-0 inset-x-0 border-b-0 z-10 backdrop-blur-sm sm:px-4"
+    class="sm:px-4"
     :ui="{ left: 'min-w-0' }"
   >
     <template #left>
