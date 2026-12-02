@@ -915,7 +915,7 @@ an existing conversation ({now_trimmed}). Check the new_chat selector on the Con
                     .entry
                     .url
                     .as_deref()
-                    .map(|url| url.trim_end_matches('/') == url)
+                    .map(|other_url| other_url.trim_end_matches('/') == url)
                     .unwrap_or(false)
         });
         if url == base || taken {
