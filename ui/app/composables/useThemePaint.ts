@@ -3,7 +3,6 @@
 /// Transitions API (700 ms). Instant fallback when unsupported, on
 /// reduced-motion, or during SSR. Color changes run inside a short 300 ms
 /// transition window (see `.theme-color-animating` in main.css).
-import { useMounted } from '@vueuse/core'
 
 let lastPointerPosition: { x: number, y: number } | null = null
 let pointerListenerAttached = false
@@ -58,7 +57,10 @@ function withColorTransition(run: () => void): void {
 
 export function useThemePaint() {
   const colorMode = useColorMode()
-  const mounted = useMounted()
+  // Local equivalent of VueUse `useMounted`: true once mounted. Kept local
+  // so the UI does not depend on @vueuse/core for a single helper.
+  const mounted = ref(false)
+  onMounted(() => { mounted.value = true })
 
   const isDark = computed(() => mounted.value && colorMode.value === 'dark')
 

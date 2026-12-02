@@ -8,7 +8,7 @@ const newName = ref('')
 
 /// Display names are Title Case; the value stays the lowercase id.
 function titleCase(id: string): string {
-  return id.split(/[-_ ]+/).filter(Boolean).map(word => word[0].toUpperCase() + word.slice(1)).join(' ')
+  return id.split(/[-_ ]+/).filter(Boolean).map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')
 }
 
 const items = computed(() => [

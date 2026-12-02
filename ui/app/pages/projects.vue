@@ -9,6 +9,11 @@ const banner = ref<{ kind: 'success' | 'error', text: string } | null>(null)
 const folders = ref<Record<string, string>>({})
 const urls = ref<Record<string, string>>({})
 
+/// Placeholder for the side-chat URL input. Kept as a script constant
+/// (not an inline template string) because `//` inside a template
+/// attribute value breaks vue-tsc scope for the rows below (TS2304).
+const SIDE_CHAT_URL_PLACEHOLDER = 'https://muse.ai/thread/...'
+
 function syncInputs(list: BridgeProject[]) {
   for (const project of list) {
     folders.value[project.id] = project.folder ?? ''
@@ -141,7 +146,7 @@ onUnmounted(() => {
                 </td>
                 <td class="px-4 py-3">
                   <div class="flex items-center gap-2">
-                    <UInput v-model="urls[project.id]" placeholder="https://muse.ai/thread/..." spellcheck="false" size="sm" class="w-60 font-mono" />
+                    <UInput v-model="urls[project.id]" :placeholder="SIDE_CHAT_URL_PLACEHOLDER" spellcheck="false" size="sm" class="w-60 font-mono" />
                     <UButton label="Simpan" size="sm" color="neutral" variant="outline" @click="saveUrl(project.id)" />
                   </div>
                   <div v-if="!project.url" class="text-xs text-muted mt-1">
