@@ -90,7 +90,7 @@ answers 503 with build instructions. The bridge key is set on the Config page an
 
 | Route | Auth | Notes |
 | --- | --- | --- |
-| `POST /ai/chat/completions` | Bearer | Supports `stream: true`. Streaming sends the full reply in one SSE chunk. |
+| `POST /ai/chat/completions` | Bearer | Supports `stream: true`. Streaming sends one `chat.completion.chunk` per partial reply text while muse.ai types (delta = fresh suffix), then a final chunk with the complete settled text + fresh media and `finish_reason: "stop"`, then `[DONE]`. The final chunk's `delta.content` is the full text: replace, don't append, because the page text can be revised mid-stream. Tool rounds (file-tool turns) are never streamed, only the final user-facing reply. A failure mid-stream arrives as an `{"error": {"message", "type"}}` event followed by `[DONE]`. |
 | `GET /v1/models` | Bearer | Lists the configured model name, plus `muse:<project>` per project. |
 | `GET /health` | none | Reports whether the browser started. |
 | `GET /` | none | Dashboard: status, logs, projects, selectors, probe. |

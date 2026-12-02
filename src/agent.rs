@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::Regex;
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 use crate::browser::{AskReply, Attachment};
 use crate::localfs::{DirEntry, FilesystemError, LocalFilesystem, MAXIMUM_READ_CHARS, clean_path};
@@ -403,6 +404,52 @@ pub fn format_results(results: &[(ToolCall, String)]) -> String {
     parts.join("\n\n")
 }
 
+/// Run one submit round, forwarding live partial reply text to
+/// `progress` while the round is running. A round's partials are only
+/// forwarded while the round's text so far contains no tool calls, so a
+/// tool round is never shown to the user: its reply only reaches the UI
+/// as tool input, never as visible text. The gate is per snapshot — a
+/// tool tag usually opens the round, so nothing leaks at all; prose
+/// written before a later tag can leak briefly, and the authoritative
+/// final reply (full text) replaces it when the turn finishes.
+async fn run_submit_round<F, Fut, E>(
+    submit: &mut F,
+    prompt: String,
+    attachments: Vec<Attachment>,
+    progress: &Option<mpsc::Sender<String>>,
+) -> Result<AskReply, E>
+where
+    F: FnMut(String, Vec<Attachment>, Option<mpsc::Sender<String>>) -> Fut,
+    Fut: Future<Output = Result<AskReply, E>>,
+{
+    let (round_sender, mut round_receiver) = mpsc::channel::<String>(64);
+    let mut submit_future = std::pin::pin!(submit(prompt, attachments, Some(round_sender)));
+    loop {
+        tokio::select! {
+            result = &mut submit_future => {
+                // Drain stragglers the round sent just before returning:
+                // without this, a snapshot buffered at the same instant
+                // as the reply is lost when the loop breaks.
+                while let Ok(snapshot) = round_receiver.try_recv() {
+                    if let Some(sink) = progress {
+                        if parse_tool_calls(&snapshot).is_empty() {
+                            let _ = sink.try_send(snapshot);
+                        }
+                    }
+                }
+                break result;
+            }
+            Some(snapshot) = round_receiver.recv() => {
+                if let Some(sink) = progress {
+                    if parse_tool_calls(&snapshot).is_empty() {
+                        let _ = sink.try_send(snapshot);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub async fn run_agent<F, Fut, E>(
     first_prompt: String,
     first_attachments: Vec<Attachment>,
@@ -410,12 +457,14 @@ pub async fn run_agent<F, Fut, E>(
     filesystem: &ScopedFilesystem,
     policy: &Policy,
     maximum_steps: usize,
+    progress: Option<mpsc::Sender<String>>,
 ) -> Result<AskReply, E>
 where
-    F: FnMut(String, Vec<Attachment>) -> Fut,
+    F: FnMut(String, Vec<Attachment>, Option<mpsc::Sender<String>>) -> Fut,
     Fut: Future<Output = Result<AskReply, E>>,
 {
-    let mut reply = submit(first_prompt, first_attachments).await?;
+    let mut reply =
+        run_submit_round(&mut submit, first_prompt, first_attachments, &progress).await?;
     let mut previous: Option<Vec<ToolCall>> = None;
     for _ in 0..maximum_steps {
         let calls = parse_tool_calls(&reply.text);
@@ -442,7 +491,8 @@ where
                 (call, response)
             })
             .collect();
-        reply = submit(format_results(&results), Vec::new()).await?;
+        reply =
+            run_submit_round(&mut submit, format_results(&results), Vec::new(), &progress).await?;
     }
     if !parse_tool_calls(&reply.text).is_empty() {
         return Ok(AskReply {
@@ -514,7 +564,7 @@ def hi():
         let final_reply = run_agent(
             "read hello.txt".to_string(),
             Vec::new(),
-            |message, _attachments| {
+            |message, _attachments, _progress| {
                 step += 1;
                 async move {
                     if step == 1 {
@@ -538,6 +588,7 @@ def hi():
             &scoped,
             &policy,
             8,
+            None,
         )
         .await
         .unwrap();
@@ -546,5 +597,97 @@ def hi():
         // Only the final reply's media is kept.
         assert_eq!(final_reply.media.len(), 1);
         assert_eq!(final_reply.media[0].media_type, "image");
+    }
+
+    /// A fake submit that streams partial snapshots into the round
+    /// channel (yielding after each send so the drain loop runs) and
+    /// then returns the given reply text.
+    fn streaming_submit(
+        rounds: Vec<(Vec<&'static str>, &'static str)>,
+    ) -> impl FnMut(
+        String,
+        Vec<Attachment>,
+        Option<mpsc::Sender<String>>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AskReply, String>> + Send>,
+    > {
+        let mut rounds = rounds.into_iter();
+        move |_message, _attachments, progress| {
+            let (snapshots, reply_text) = rounds.next().unwrap();
+            let snapshots: Vec<String> = snapshots.into_iter().map(str::to_string).collect();
+            let reply_text = reply_text.to_string();
+            Box::pin(async move {
+                for snapshot in snapshots {
+                    if let Some(sender) = &progress {
+                        let _ = sender.try_send(snapshot);
+                    }
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, String>(AskReply {
+                    text: reply_text,
+                    media: Vec::new(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_agent_streams_final_round_partials_in_order() {
+        let directory = tempdir().unwrap();
+        let scoped =
+            ScopedFilesystem::new(LocalFilesystem::new(directory.path()).unwrap(), "proj").unwrap();
+        let policy = Policy::new(BTreeSet::new()).unwrap();
+        let (progress_sender, mut progress_receiver) = mpsc::channel::<String>(64);
+        let final_reply = run_agent(
+            "halo".to_string(),
+            Vec::new(),
+            streaming_submit(vec![(vec!["Hel", "Hello", "Hello world"], "Hello world")]),
+            &scoped,
+            &policy,
+            8,
+            Some(progress_sender),
+        )
+        .await
+        .unwrap();
+        assert_eq!(final_reply.text, "Hello world");
+        let mut received = Vec::new();
+        while let Ok(snapshot) = progress_receiver.try_recv() {
+            received.push(snapshot);
+        }
+        assert_eq!(received, vec!["Hel", "Hello", "Hello world"]);
+    }
+
+    #[tokio::test]
+    async fn run_agent_suppresses_tool_round_partials() {
+        let directory = tempdir().unwrap();
+        let scoped =
+            ScopedFilesystem::new(LocalFilesystem::new(directory.path()).unwrap(), "proj").unwrap();
+        let policy = Policy::new(BTreeSet::from(["read".to_string()])).unwrap();
+        let (progress_sender, mut progress_receiver) = mpsc::channel::<String>(64);
+        let final_reply = run_agent(
+            "read hello.txt".to_string(),
+            Vec::new(),
+            streaming_submit(vec![
+                (
+                    vec!["<tool name=\"read\" path=\"hello.txt\"/>"],
+                    "<tool name=\"read\" path=\"hello.txt\"/>",
+                ),
+                (vec!["Done", "Done reading!"], "Done reading!"),
+            ]),
+            &scoped,
+            &policy,
+            8,
+            Some(progress_sender),
+        )
+        .await
+        .unwrap();
+        assert_eq!(final_reply.text, "Done reading!");
+        let mut received = Vec::new();
+        while let Ok(snapshot) = progress_receiver.try_recv() {
+            received.push(snapshot);
+        }
+        // Nothing from the tool round (its first snapshot already held
+        // the tool tag); only the final round streamed.
+        assert_eq!(received, vec!["Done", "Done reading!"]);
     }
 }

@@ -279,6 +279,111 @@ export async function sendChatCompletion(
   return { text: message?.content ?? '', media: message?.media ?? [] }
 }
 
+/// One streamed chunk from `/ai/chat/completions` with `stream: true`.
+interface BridgeStreamChunk {
+  choices?: { delta?: { content?: string, media?: BridgeMedia[] }, finish_reason?: string | null }[]
+  error?: { message?: string, type?: string }
+}
+
+/// Same as `sendChatCompletion`, but the reply streams live: partial
+/// reply text arrives through `onPartial` while muse.ai is still
+/// typing. Partials are deltas appended in order; the final chunk
+/// carries the complete settled text (it replaces, not appends) plus
+/// any fresh media, because the page text can be revised mid-stream.
+export async function sendChatCompletionStream(
+  project: string,
+  text: string,
+  opts: { attachments?: BridgeAttachment[], signal?: AbortSignal, replyTo?: BridgeReplyTo, onPartial?: (text: string) => void } = {}
+): Promise<BridgeReply> {
+  const attachments = opts.attachments ?? []
+  const sendText = opts.replyTo ? composeQuotedText(opts.replyTo, text) : text
+  const content: unknown[] = []
+  if (sendText.trim()) {
+    content.push({ type: 'text', text: sendText })
+  }
+  for (const a of attachments) {
+    content.push({ type: 'image_url', image_url: { url: a.dataUrl } })
+  }
+  const { key } = useBridgeKey()
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (key.value) {
+    headers.Authorization = `Bearer ${key.value}`
+  }
+  const response = await fetch('/ai/chat/completions', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      project,
+      messages: [{ role: 'user', content: attachments.length ? content : sendText }],
+      stream: true,
+      ...(opts.replyTo ? { reply_to: opts.replyTo } : {})
+    }),
+    signal: opts.signal
+  })
+  if (!response.ok) {
+    // Error JSON, same shape as bridgeFetch.
+    let message = `HTTP ${response.status}`
+    try {
+      const data = await response.json()
+      if (data?.error?.message) message = data.error.message
+    } catch {
+      // keep the status fallback
+    }
+    const error = new Error(message) as Error & { status?: number }
+    error.status = response.status
+    throw error
+  }
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error('Streaming tidak tersedia dari server')
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let accumulated = ''
+  let final_text = ''
+  let media: BridgeMedia[] = []
+  let finished = false
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let boundary = buffer.indexOf('\n\n')
+      while (boundary >= 0) {
+        const event = buffer.slice(0, boundary)
+        buffer = buffer.slice(boundary + 2)
+        for (const line of event.split('\n')) {
+          const line_text = line.startsWith('data:') ? line.slice(5).trimStart() : ''
+          if (!line_text) continue
+          if (line_text === '[DONE]') {
+            finished = true
+            break
+          }
+          const chunk = JSON.parse(line_text) as BridgeStreamChunk
+          if (chunk.error) throw new Error(chunk.error.message || 'Streaming gagal')
+          const choice = chunk.choices?.[0]
+          if (!choice) continue
+          if (choice.finish_reason === 'stop') {
+            // Authoritative full text + media: replaces the accumulated text.
+            if (choice.delta?.content !== undefined) final_text = choice.delta.content
+            media = choice.delta?.media ?? []
+            finished = true
+          } else if (choice.delta?.content) {
+            accumulated += choice.delta.content
+            opts.onPartial?.(accumulated)
+          }
+        }
+        if (finished) break
+        boundary = buffer.indexOf('\n\n')
+      }
+      if (finished) break
+    }
+  } finally {
+    try { reader.cancel() } catch {
+      // already closed
+    }
+  }
+  return { text: final_text || accumulated, media }
+}
+
 export function useBridgeProjects() {
   const projects = useState<BridgeProject[]>('bridge-projects', () => [])
   const current = useState<string | null>('bridge-current-project', () => null)

@@ -100,19 +100,41 @@ async function send(text: string, pushUser = true, atts: BridgeAttachment[] = []
   error.value = undefined
   abort = new AbortController()
 
+  // The assistant reply streams live: an empty message is pushed first
+  // and its text part grows with every partial, so the answer appears
+  // while muse.ai is still typing.
+  const live_message = newBridgeMessageWithParts('assistant', [{ type: 'text', text: '' }])
+  let live_text = ''
+  const drop_live_message = () => {
+    const thread = messagesFor(project_id)
+    const live_index = thread.findIndex(message => message.id === live_message.id)
+    if (live_index >= 0) thread.splice(live_index, 1)
+  }
+  pushMessage(project_id, live_message)
+
   try {
-    const reply = await sendChatCompletion(project_id, text, { attachments: atts, signal: abort.signal, replyTo: quote ?? undefined })
+    const reply = await sendChatCompletionStream(project_id, text, {
+      attachments: atts,
+      signal: abort.signal,
+      replyTo: quote ?? undefined,
+      onPartial: (partial_text) => {
+        live_text = partial_text
+        live_message.parts = [{ type: 'text', text: partial_text }]
+      }
+    })
     const parts: UIMessage['parts'] = []
     if (reply.text) parts.push({ type: 'text', text: reply.text })
     parts.push(...bridgeMediaToParts(reply.media))
-    pushMessage(project_id, newBridgeMessageWithParts('assistant', parts))
+    live_message.parts = parts.length ? parts : [{ type: 'text', text: '' }]
     await refreshProjects()
-  } catch (error) {
-    if ((error as Error).name === 'AbortError') {
-      // Stopped by the user: the user message stays, no reply is added.
-    } else {
-      error.value = e as Error
-      toast.add({ description: (error as Error).message, icon: 'i-lucide-alert-circle', color: 'error' })
+  } catch (caught_error) {
+    // Stopped by the user, or failed mid-stream: drop the live reply
+    // when it stayed empty, otherwise keep the partial text that
+    // already arrived.
+    if (!live_text) drop_live_message()
+    if ((caught_error as Error).name !== 'AbortError') {
+      error.value = caught_error as Error
+      toast.add({ description: (caught_error as Error).message, icon: 'i-lucide-alert-circle', color: 'error' })
     }
   } finally {
     status.value = 'ready'

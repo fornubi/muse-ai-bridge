@@ -111,6 +111,20 @@ pub trait BrowserClient: Send + Sync {
         project: String,
         attachments: Vec<Attachment>,
     ) -> BoxFuture<'_, Result<AskReply, BrowserError>>;
+    /// Same as `ask`, but live partial reply text (full combined text,
+    /// whenever it changes) is sent on `progress` while muse.ai types.
+    /// The default ignores progress and behaves exactly like `ask`, so
+    /// clients without a worker (tests, fakes) need no change.
+    fn ask_with_progress(
+        &self,
+        prompt: String,
+        project: String,
+        attachments: Vec<Attachment>,
+        progress: Option<mpsc::Sender<String>>,
+    ) -> BoxFuture<'_, Result<AskReply, BrowserError>> {
+        let _ = progress;
+        self.ask(prompt, project, attachments)
+    }
     fn inspect(&self) -> BoxFuture<'_, Result<ProbeReport, BrowserError>>;
     /// Capture the current page as a JPEG. Returns `BrowserError::Busy`
     /// (without queueing) when a chat turn is running or queued, so a
@@ -921,6 +935,22 @@ Check the new_chat selector on the Config page, then probe."
         project: &str,
         attachments: &[Attachment],
     ) -> Result<AskReply, BrowserError> {
+        self.ask_with_progress(prompt, project, attachments, None)
+            .await
+    }
+
+    /// Same as `ask`, but the combined fresh reply text is also sent on
+    /// `progress` (full text so far, whenever it changes) while muse.ai
+    /// types, so the caller can stream it live. Sends are best effort:
+    /// a dropped snapshot is harmless because the settled full text is
+    /// returned as the final reply.
+    pub async fn ask_with_progress(
+        &mut self,
+        prompt: &str,
+        project: &str,
+        attachments: &[Attachment],
+        progress: Option<mpsc::Sender<String>>,
+    ) -> Result<AskReply, BrowserError> {
         let selectors = self.selectors().await;
         self.open_chat_for(project, &selectors).await?;
 
@@ -1010,6 +1040,11 @@ Check the new_chat selector on the Config page, then probe."
             if current != last {
                 last = current;
                 stable_since = now;
+                if let Some(progress_sender) = &progress {
+                    // Best effort: never stall the browser loop on a slow
+                    // consumer; the settled full text is returned anyway.
+                    let _ = progress_sender.try_send(last.clone());
+                }
             } else if !current.is_empty() && !busy && now.duration_since(stable_since) >= settle {
                 break;
             }
@@ -1106,6 +1141,7 @@ enum Job {
         project: String,
         attachments: Vec<Attachment>,
         sender: oneshot::Sender<Result<AskReply, BrowserError>>,
+        progress: Option<mpsc::Sender<String>>,
     },
     Inspect {
         sender: oneshot::Sender<Result<ProbeReport, BrowserError>>,
@@ -1215,9 +1251,12 @@ impl Worker {
                         project,
                         attachments,
                         sender,
+                        progress,
                     } => {
                         busy_clone.store(true, Ordering::SeqCst);
-                        let response = browser.ask(&prompt, &project, &attachments).await;
+                        let response = browser
+                            .ask_with_progress(&prompt, &project, &attachments, progress)
+                            .await;
                         busy_clone.store(false, Ordering::SeqCst);
                         let mut guard = snap_clone.write().await;
                         guard.current_project = browser.current.clone();
@@ -1449,12 +1488,15 @@ mod tests {
     }
 }
 
-impl BrowserClient for Worker {
-    fn ask(
+impl Worker {
+    /// Queue one chat turn on the single browser worker, optionally
+    /// streaming live partial reply text on `progress`.
+    fn submit_ask(
         &self,
         prompt: String,
         project: String,
         attachments: Vec<Attachment>,
+        progress: Option<mpsc::Sender<String>>,
     ) -> BoxFuture<'_, Result<AskReply, BrowserError>> {
         Box::pin(async move {
             if !self.ready_flag.load(Ordering::SeqCst) {
@@ -1476,6 +1518,7 @@ impl BrowserClient for Worker {
                     project,
                     attachments,
                     sender,
+                    progress,
                 })
                 .await
                 .is_err()
@@ -1493,6 +1536,27 @@ impl BrowserClient for Worker {
                 Err(_) => Err(BrowserError::Timeout("request timed out".to_string())),
             }
         })
+    }
+}
+
+impl BrowserClient for Worker {
+    fn ask(
+        &self,
+        prompt: String,
+        project: String,
+        attachments: Vec<Attachment>,
+    ) -> BoxFuture<'_, Result<AskReply, BrowserError>> {
+        self.submit_ask(prompt, project, attachments, None)
+    }
+
+    fn ask_with_progress(
+        &self,
+        prompt: String,
+        project: String,
+        attachments: Vec<Attachment>,
+        progress: Option<mpsc::Sender<String>>,
+    ) -> BoxFuture<'_, Result<AskReply, BrowserError>> {
+        self.submit_ask(prompt, project, attachments, progress)
     }
 
     fn inspect(&self) -> BoxFuture<'_, Result<ProbeReport, BrowserError>> {

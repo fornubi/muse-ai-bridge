@@ -16,6 +16,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc;
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
@@ -499,6 +500,275 @@ fn completion_object(model: &str, reply: &AskReply) -> Value {
             "finish_reason": "stop"
         }]
     })
+}
+
+/// One `chat.completion.chunk` object: `delta` carries the new text (or,
+/// on the final chunk, the complete settled text), `finish_reason` is
+/// null until the turn ends.
+fn completion_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    delta: Value,
+    finish_reason: Value,
+) -> Value {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason
+        }]
+    })
+}
+
+/// New text since the previous partial: the suffix after the longest
+/// common prefix. muse.ai replies normally grow by appending, so the
+/// delta is the fresh tail; when the page revises earlier text, the
+/// common prefix shrinks and the delta re-sends from the edit point.
+/// The final chunk still carries the full settled text, so a client
+/// that replaces on finish always ends up exact.
+fn partial_delta<'a>(previous: &str, current: &'a str) -> &'a str {
+    let mut length = 0;
+    for (previous_char, current_char) in previous.chars().zip(current.chars()) {
+        if previous_char != current_char {
+            break;
+        }
+        length += current_char.len_utf8();
+    }
+    &current[length..]
+}
+
+/// Emit one partial delta chunk for a fresh reply snapshot.
+/// Returns false when the client went away (the caller should stop
+/// the turn); true when the chunk was sent or there was nothing new.
+async fn send_partial_chunk(
+    event_sender: &mpsc::Sender<Result<Event, Infallible>>,
+    completion_id: &str,
+    created: u64,
+    model_name: &str,
+    last_emitted: &mut String,
+    sent_role: &mut bool,
+    snapshot: String,
+) -> bool {
+    let delta = partial_delta(last_emitted, &snapshot).to_string();
+    if delta.is_empty() {
+        return true;
+    }
+    *last_emitted = snapshot;
+    let mut delta_object = json!({ "content": delta });
+    if !*sent_role {
+        delta_object["role"] = json!("assistant");
+        *sent_role = true;
+    }
+    let chunk = completion_chunk(
+        completion_id,
+        created,
+        model_name,
+        delta_object,
+        Value::Null,
+    );
+    event_sender
+        .send(Ok(Event::default().data(chunk.to_string())))
+        .await
+        .is_ok()
+}
+
+/// HTTP status, error type and message for a chat failure inside a
+/// stream, mirroring the non-stream error arms below.
+fn stream_error(error: &BrowserError) -> (u16, &'static str, String) {
+    match error {
+        BrowserError::Timeout(message) => (504, "timeout", message.clone()),
+        BrowserError::Unavailable(message) => (503, "browser_unavailable", message.clone()),
+        BrowserError::Upstream(message) => (
+            502,
+            "upstream_error",
+            format!("muse.ai browser error: {message}"),
+        ),
+        BrowserError::Busy(message) => (503, "browser_busy", message.clone()),
+    }
+}
+
+/// Stream a chat turn as SSE: partial reply text flows as delta chunks
+/// while muse.ai types; the final chunk carries the complete settled
+/// text plus fresh media and `finish_reason: "stop"`, then `[DONE]`.
+/// The final chunk's `delta.content` is the full text on purpose —
+/// clients should replace (not append) it — because the page text can
+/// be revised mid-stream, so only the settled text is authoritative.
+/// Tool rounds never stream (see `run_agent`): only the final,
+/// user-facing reply reaches the client.
+async fn stream_chat_completions(
+    state: ApplicationState,
+    project: String,
+    send_prompt: String,
+    attachments: Vec<Attachment>,
+    prompt: String,
+    user_media_json: Option<String>,
+    omitted_user: usize,
+    reply_to: Option<String>,
+    prompt_chars: usize,
+    start_time: Instant,
+) -> Response {
+    let (progress_sender, mut progress_receiver) = mpsc::channel::<String>(64);
+    let (event_sender, event_receiver) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+    let created = unix_now();
+    let model_name = state.configuration.model_name.clone();
+    tokio::spawn(async move {
+        let ask_future = async {
+            match &state.agent {
+                None => {
+                    state
+                        .browser
+                        .ask_with_progress(
+                            send_prompt,
+                            project.clone(),
+                            attachments,
+                            Some(progress_sender),
+                        )
+                        .await
+                }
+                Some((filesystem, policy)) => {
+                    let folder = state.store.folder_for(&project);
+                    let scoped = match ScopedFilesystem::new(filesystem.clone(), &folder) {
+                        Ok(scoped_filesystem) => scoped_filesystem,
+                        Err(error) => return Err(BrowserError::Upstream(error.to_string())),
+                    };
+                    let first_prompt = format!(
+                        "{}\n\n{send_prompt}",
+                        protocol_text(&policy.allowed_operations, &folder)
+                    );
+                    let browser = Arc::clone(&state.browser);
+                    let project_for_agent = project.clone();
+                    run_agent(
+                        first_prompt,
+                        attachments,
+                        move |text, atts, round_progress| {
+                            let browser = Arc::clone(&browser);
+                            let project = project_for_agent.clone();
+                            async move {
+                                browser
+                                    .ask_with_progress(text, project, atts, round_progress)
+                                    .await
+                            }
+                        },
+                        &scoped,
+                        policy,
+                        state.configuration.maximum_tool_steps,
+                        Some(progress_sender),
+                    )
+                    .await
+                }
+            }
+        };
+        tokio::pin!(ask_future);
+        let mut last_emitted = String::new();
+        let mut sent_role = false;
+        let reply_result = loop {
+            tokio::select! {
+                Some(snapshot) = progress_receiver.recv() => {
+                    if !send_partial_chunk(
+                        &event_sender,
+                        &completion_id,
+                        created,
+                        &model_name,
+                        &mut last_emitted,
+                        &mut sent_role,
+                        snapshot,
+                    )
+                    .await
+                    {
+                        // Client went away; stop the turn.
+                        return;
+                    }
+                }
+                result = &mut ask_future => {
+                    // Drain stragglers the reply sent just before
+                    // completing, so no partial is lost when the future
+                    // and a snapshot finish together.
+                    while let Ok(snapshot) = progress_receiver.try_recv() {
+                        if !send_partial_chunk(
+                            &event_sender,
+                            &completion_id,
+                            created,
+                            &model_name,
+                            &mut last_emitted,
+                            &mut sent_role,
+                            snapshot,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    }
+                    break result;
+                }
+            }
+        };
+        match reply_result {
+            Ok(reply) => {
+                state.stats.record(
+                    200,
+                    start_time.elapsed().as_millis() as u64,
+                    prompt_chars,
+                    true,
+                    &project,
+                );
+                record_chat_turn(
+                    &state,
+                    &project,
+                    &prompt,
+                    user_media_json.as_deref(),
+                    omitted_user,
+                    &reply,
+                    reply_to.as_deref(),
+                );
+                let final_chunk = completion_chunk(
+                    &completion_id,
+                    created,
+                    &model_name,
+                    json!({ "content": reply.text, "media": reply.media }),
+                    json!("stop"),
+                );
+                if event_sender
+                    .send(Ok(Event::default().data(final_chunk.to_string())))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = event_sender.send(Ok(Event::default().data("[DONE]"))).await;
+            }
+            Err(error) => {
+                let (status, error_type, message) = stream_error(&error);
+                state.stats.record(
+                    status,
+                    start_time.elapsed().as_millis() as u64,
+                    prompt_chars,
+                    true,
+                    &project,
+                );
+                let payload = json!({ "error": { "message": message, "type": error_type } });
+                if event_sender
+                    .send(Ok(Event::default().data(payload.to_string())))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = event_sender.send(Ok(Event::default().data("[DONE]"))).await;
+            }
+        }
+    });
+    let event_stream = stream::unfold(event_receiver, |mut receiver| async move {
+        receiver.recv().await.map(|event| (event, receiver))
+    });
+    Sse::new(event_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// Effective global identity instruction: the stored value, or the
@@ -1690,6 +1960,22 @@ async fn chat_completions(
         );
     }
 
+    if stream {
+        return stream_chat_completions(
+            state,
+            project,
+            send_prompt,
+            attachments,
+            prompt,
+            user_media_json,
+            omitted_user,
+            reply_to,
+            prompt_chars,
+            start_time,
+        )
+        .await;
+    }
+
     let reply_res = match &state.agent {
         None => {
             state
@@ -1725,14 +2011,19 @@ async fn chat_completions(
             run_agent(
                 first_prompt,
                 attachments,
-                move |text, atts| {
+                move |text, atts, round_progress| {
                     let browser = Arc::clone(&browser);
                     let project = project_for_agent.clone();
-                    async move { browser.ask(text, project, atts).await }
+                    async move {
+                        browser
+                            .ask_with_progress(text, project, atts, round_progress)
+                            .await
+                    }
                 },
                 &scoped,
                 policy,
                 state.configuration.maximum_tool_steps,
+                None,
             )
             .await
         }
@@ -1812,43 +2103,7 @@ async fn chat_completions(
         reply_to.as_deref(),
     );
 
-    if stream {
-        let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
-        let created = unix_now();
-        let model = state.configuration.model_name.clone();
-        let first = json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "delta": { "role": "assistant", "content": reply.text },
-                "finish_reason": Value::Null
-            }]
-        });
-        let last = json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "delta": {},
-                "finish_reason": "stop"
-            }]
-        });
-        let events = vec![
-            Ok::<Event, Infallible>(Event::default().data(first.to_string())),
-            Ok(Event::default().data(last.to_string())),
-            Ok(Event::default().data("[DONE]")),
-        ];
-        Sse::new(stream::iter(events))
-            .keep_alive(KeepAlive::default())
-            .into_response()
-    } else {
-        Json(completion_object(&state.configuration.model_name, &reply)).into_response()
-    }
+    Json(completion_object(&state.configuration.model_name, &reply)).into_response()
 }
 
 #[cfg(test)]
@@ -1877,6 +2132,33 @@ mod tests {
             Box::pin(async move {
                 Ok(AskReply {
                     text: format!("[{project}] echo: {prompt} ({} files)", attachments.len()),
+                    media: Vec::new(),
+                })
+            })
+        }
+
+        fn ask_with_progress(
+            &self,
+            prompt: String,
+            project: String,
+            attachments: Vec<Attachment>,
+            progress: Option<mpsc::Sender<String>>,
+        ) -> BoxFuture<'_, Result<AskReply, BrowserError>> {
+            Box::pin(async move {
+                let text = format!("[{project}] echo: {prompt} ({} files)", attachments.len());
+                if let Some(sender) = progress {
+                    // Growing prefixes, so the stream test sees real deltas.
+                    let half = text
+                        .chars()
+                        .take(text.chars().count() / 2)
+                        .collect::<String>();
+                    let _ = sender.try_send(half);
+                    tokio::task::yield_now().await;
+                    let _ = sender.try_send(text.clone());
+                    tokio::task::yield_now().await;
+                }
+                Ok(AskReply {
+                    text,
                     media: Vec::new(),
                 })
             })
@@ -2228,6 +2510,65 @@ mod tests {
         );
         // The media field is always present (empty when there is no media).
         assert_eq!(json["choices"][0]["message"]["media"], json!([]));
+    }
+
+    #[test]
+    fn partial_delta_is_the_suffix_after_the_common_prefix() {
+        assert_eq!(partial_delta("", "Hello"), "Hello");
+        assert_eq!(partial_delta("Hello", "Hello"), "");
+        assert_eq!(partial_delta("Hello", "Hello world"), " world");
+        assert_eq!(partial_delta("Hello world", "Hello there"), "there");
+        assert_eq!(partial_delta("kucing", "kucing oranye"), " oranye");
+        assert_eq!(partial_delta("aé", "aéx"), "x");
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_emits_partial_deltas_then_final_chunk() {
+        let directory = tempdir().unwrap();
+        let application = test_application(directory.path());
+        let response = application
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ai/chat/completions")
+                    .header("authorization", format!("Bearer {TEST_API_KEY}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"project": "pong", "messages": [{"role": "user", "content": "Halo"}], "stream": true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        let chunks: Vec<Value> = body
+            .split("\n\n")
+            .filter_map(|event| event.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        // First turn: the identity instruction is prepended to the prompt.
+        let full = format!("[pong] echo: {DEFAULT_IDENTITY_INSTRUCTION}\n\nHalo (0 files)");
+        let half: String = full.chars().take(full.chars().count() / 2).collect();
+        assert_eq!(chunks.len(), 3, "unexpected SSE body: {body}");
+        // First partial carries the role and the first half of the text.
+        assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(chunks[0]["choices"][0]["delta"]["content"], half);
+        assert_eq!(chunks[0]["choices"][0]["finish_reason"], Value::Null);
+        // Second partial is only the fresh suffix, no role repeat.
+        assert_eq!(
+            chunks[1]["choices"][0]["delta"]["content"],
+            &full[half.len()..]
+        );
+        assert!(chunks[1]["choices"][0]["delta"].get("role").is_none());
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], Value::Null);
+        // Final chunk carries the complete settled text + media + stop.
+        assert_eq!(chunks[2]["choices"][0]["delta"]["content"], full);
+        assert_eq!(chunks[2]["choices"][0]["delta"]["media"], json!([]));
+        assert_eq!(chunks[2]["choices"][0]["finish_reason"], "stop");
+        assert!(body.contains("data: [DONE]"), "unexpected SSE body: {body}");
     }
 
     #[test]
