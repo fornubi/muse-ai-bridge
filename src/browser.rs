@@ -1651,7 +1651,13 @@ impl BrowserClient for Worker {
                 self.switching.store(false, Ordering::SeqCst);
                 return Err("Browser worker stopped.".to_string());
             }
-            match tokio::time::timeout(Duration::from_secs(150), receiver).await {
+            // The switch job queues behind a running ask in the worker,
+            // so the wait must cover a full ask (up to `reply_timeout`)
+            // plus the browser restart — otherwise a long reply makes
+            // the switch look failed while it is still legitimately
+            // queued behind the turn.
+            let switch_timeout = self.reply_timeout + Duration::from_secs(120);
+            match tokio::time::timeout(switch_timeout, receiver).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) => {
                     // The worker dropped the request; nothing will clear
@@ -1661,10 +1667,10 @@ impl BrowserClient for Worker {
                 }
                 // The worker clears `switching` when the job finishes; the
                 // switch may still complete after this timeout.
-                Err(_) => Err(
-                    "Timed out switching accounts (150s). The switch may still finish; check /api/status."
-                        .to_string(),
-                ),
+                Err(_) => Err(format!(
+                    "Timed out switching accounts ({}s). The switch may still finish; check /api/status.",
+                    switch_timeout.as_secs()
+                )),
             }
         })
     }

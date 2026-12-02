@@ -1,4 +1,5 @@
 import type { FileUIPart, UIMessage } from 'ai'
+import { getTextFromMessage } from '@nuxt/ui/utils/ai'
 import { LazyModalConfirm } from '#components'
 
 export const PROJECT_RE = /^[A-Za-z0-9_.-]{1,64}$/
@@ -490,6 +491,17 @@ function signatureOf(m: BridgeMessage): string {
   return JSON.stringify([m.role, m.parts, m.replyTo ?? null])
 }
 
+/// True when a live assistant message is a stale snapshot of a recorded
+/// reply: its text is a non-empty strict prefix of a history row's text
+/// (streaming deltas accumulate, so an aborted stream's last partial is
+/// always a prefix of the finished reply).
+function isStalePartial(message: BridgeMessage, history_texts: string[]): boolean {
+  if (message.role !== 'assistant') return false
+  const text = getTextFromMessage(message)
+  if (!text) return false
+  return history_texts.some(history_text => history_text.length > text.length && history_text.startsWith(text))
+}
+
 export function useBridgeThreads() {
   const threads = useState<Record<string, BridgeMessage[]>>('bridge-threads', () => ({}))
   const pendingFirst = useState<{ project: string, text: string } | null>('bridge-pending-first', () => null)
@@ -515,7 +527,13 @@ export function useBridgeThreads() {
   /// Matching is multiset-based, so two identical turns sent in a row
   /// still both survive. Unmatched live messages (e.g. sent while the
   /// history was loading) stay at the end, in order.
-  function loadHistory(project: string, rows: BridgeHistoryMessage[]) {
+  /// When `dropStalePartials` is set, an unmatched live assistant message
+  /// whose text is a strict prefix of a recorded reply is dropped: it is
+  /// the stale snapshot of an aborted stream, and the recorded reply
+  /// already shows the finished text. The caller must only set it when
+  /// no stream is running for the project — a partial still growing
+  /// must never be dropped.
+  function loadHistory(project: string, rows: BridgeHistoryMessage[], dropStalePartials = false) {
     const live = messagesFor(project)
     const used = new Set<number>()
     const merged: BridgeMessage[] = []
@@ -530,8 +548,12 @@ export function useBridgeThreads() {
         merged.push(message)
       }
     }
+    const history_texts = rows.filter(row => row.role === 'assistant').map(row => row.content)
     for (let i = 0; i < live.length; i++) {
-      if (!used.has(i)) merged.push(live[i]!)
+      if (used.has(i)) continue
+      const live_message = live[i]!
+      if (dropStalePartials && isStalePartial(live_message, history_texts)) continue
+      merged.push(live_message)
     }
     threads.value[project] = merged
   }

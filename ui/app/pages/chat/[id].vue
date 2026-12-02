@@ -41,19 +41,21 @@ watch([ready, project, param, projects], () => {
 
 const messages = computed(() => messagesFor(project.value))
 
-/// Server history already loaded for these projects in this page session.
-/// Thread state lives only for the page load, so one fetch per project is
-/// enough; live turns sent afterwards are merged, never duplicated (see
-/// `loadHistory` in useBridgeThreads).
-const historyLoaded = ref(new Set<string>())
-
+/// Server history for the open project. It is refetched on every
+/// navigation to the project, not just once per page session: a turn
+/// that was still running in the background when the user left can
+/// have finished and been recorded since, and only a fresh fetch
+/// shows it. Merging is idempotent (see `loadHistory`), so refetching
+/// never duplicates.
+/// No stream is running for this project while the page is not in a
+/// submitted state, so a stale partial left by an aborted stream may
+/// be dropped in favour of the recorded reply.
 async function loadServerHistory() {
   const project_id = project.value
-  if (!project_id || !valid.value || historyLoaded.value.has(project_id)) return
-  historyLoaded.value.add(project_id)
+  if (!project_id || !valid.value) return
   try {
     const rows = await fetchProjectMessages(project_id, 100)
-    loadHistory(project_id, rows)
+    loadHistory(project_id, rows, status.value !== 'submitted')
   } catch {
     // History is best-effort: a failed fetch must not block live chat.
   }

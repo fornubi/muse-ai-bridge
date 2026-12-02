@@ -600,6 +600,11 @@ fn stream_error(error: &BrowserError) -> (u16, &'static str, String) {
 /// be revised mid-stream, so only the settled text is authoritative.
 /// Tool rounds never stream (see `run_agent`): only the final,
 /// user-facing reply reaches the client.
+/// The turn is detached from the client: a disconnect only stops the
+/// streaming, never the turn itself. The ask keeps running to
+/// completion and is recorded in chat history even when nobody is
+/// watching anymore, so switching projects or accounts mid-reply never
+/// loses the answer.
 async fn stream_chat_completions(
     state: ApplicationState,
     project: String,
@@ -667,9 +672,15 @@ async fn stream_chat_completions(
         tokio::pin!(ask_future);
         let mut last_emitted = String::new();
         let mut sent_role = false;
+        // The client going away only stops the forwarding: the turn
+        // itself keeps running (see the doc comment above). The progress
+        // arm is disabled once the client is gone, so the loop just
+        // drives the ask future to completion and the turn is recorded
+        // below like any other finished turn.
+        let mut client_gone = false;
         let reply_result = loop {
             tokio::select! {
-                Some(snapshot) = progress_receiver.recv() => {
+                Some(snapshot) = progress_receiver.recv(), if !client_gone => {
                     if !send_partial_chunk(
                         &event_sender,
                         &completion_id,
@@ -681,8 +692,7 @@ async fn stream_chat_completions(
                     )
                     .await
                     {
-                        // Client went away; stop the turn.
-                        return;
+                        client_gone = true;
                     }
                 }
                 result = &mut ask_future => {
@@ -701,7 +711,9 @@ async fn stream_chat_completions(
                         )
                         .await
                         {
-                            return;
+                            // Client went away mid-drain; the turn is
+                            // already in hand, so just stop forwarding.
+                            break;
                         }
                     }
                     break result;
@@ -1774,6 +1786,131 @@ fn auto_project(state: &ApplicationState, messages: &[Value]) -> Option<String> 
     Some(project_id)
 }
 
+/// Error outcome of a finished turn, as the HTTP pieces the handler
+/// turns into an error response.
+struct TurnFailure {
+    status: StatusCode,
+    message: String,
+    error_type: &'static str,
+}
+
+impl From<&BrowserError> for TurnFailure {
+    fn from(error: &BrowserError) -> Self {
+        let (status, error_type, message) = stream_error(error);
+        Self {
+            status: StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            message,
+            error_type,
+        }
+    }
+}
+
+/// Run one non-stream chat turn to completion and record it, detached
+/// from the HTTP request (see the `tokio::spawn` call in
+/// `chat_completions`): the handler awaits the outcome for its HTTP
+/// response, but dropping the handler — client disconnected, user
+/// navigated away mid-reply — never stops the turn. The spawned task
+/// still finishes the ask, records the stats and the turn in SQLite,
+/// and only then lets its result go. Only successful turns are
+/// recorded in history.
+async fn execute_turn(
+    state: ApplicationState,
+    project: String,
+    send_prompt: String,
+    attachments: Vec<Attachment>,
+    prompt: String,
+    user_media_json: Option<String>,
+    omitted_user: usize,
+    reply_to: Option<String>,
+    prompt_chars: usize,
+    start_time: Instant,
+) -> Result<AskReply, TurnFailure> {
+    let reply_result = match &state.agent {
+        None => {
+            state
+                .browser
+                .ask(send_prompt, project.clone(), attachments)
+                .await
+        }
+        Some((filesystem, policy)) => {
+            let folder = state.store.folder_for(&project);
+            let scoped = match ScopedFilesystem::new(filesystem.clone(), &folder) {
+                Ok(scoped_filesystem) => scoped_filesystem,
+                Err(error) => {
+                    state.stats.record(
+                        500,
+                        start_time.elapsed().as_millis() as u64,
+                        prompt_chars,
+                        false,
+                        &project,
+                    );
+                    return Err(TurnFailure {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        message: error.to_string(),
+                        error_type: "server_error",
+                    });
+                }
+            };
+            let first_prompt = format!(
+                "{}\n\n{send_prompt}",
+                protocol_text(&policy.allowed_operations, &folder)
+            );
+            let browser = Arc::clone(&state.browser);
+            let project_for_agent = project.clone();
+            run_agent(
+                first_prompt,
+                attachments,
+                move |text, atts, round_progress| {
+                    let browser = Arc::clone(&browser);
+                    let project = project_for_agent.clone();
+                    async move {
+                        browser
+                            .ask_with_progress(text, project, atts, round_progress)
+                            .await
+                    }
+                },
+                &scoped,
+                policy,
+                state.configuration.maximum_tool_steps,
+                None,
+            )
+            .await
+        }
+    };
+    match reply_result {
+        Ok(reply) => {
+            state.stats.record(
+                200,
+                start_time.elapsed().as_millis() as u64,
+                prompt_chars,
+                false,
+                &project,
+            );
+            record_chat_turn(
+                &state,
+                &project,
+                &prompt,
+                user_media_json.as_deref(),
+                omitted_user,
+                &reply,
+                reply_to.as_deref(),
+            );
+            Ok(reply)
+        }
+        Err(error) => {
+            let (status, _, _) = stream_error(&error);
+            state.stats.record(
+                status,
+                start_time.elapsed().as_millis() as u64,
+                prompt_chars,
+                false,
+                &project,
+            );
+            Err(TurnFailure::from(&error))
+        }
+    }
+}
+
 async fn chat_completions(
     State(state): State<ApplicationState>,
     headers: HeaderMap,
@@ -1976,132 +2113,36 @@ async fn chat_completions(
         .await;
     }
 
-    let reply_res = match &state.agent {
-        None => {
-            state
-                .browser
-                .ask(send_prompt.clone(), project.clone(), attachments)
-                .await
-        }
-        Some((filesystem, policy)) => {
-            let folder = state.store.folder_for(&project);
-            let scoped = match ScopedFilesystem::new(filesystem.clone(), &folder) {
-                Ok(scoped_filesystem) => scoped_filesystem,
-                Err(error) => {
-                    state.stats.record(
-                        500,
-                        start_time.elapsed().as_millis() as u64,
-                        prompt_chars,
-                        stream,
-                        &project,
-                    );
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        error.to_string(),
-                        "server_error",
-                    );
-                }
-            };
-            let first_prompt = format!(
-                "{}\n\n{send_prompt}",
-                protocol_text(&policy.allowed_operations, &folder)
-            );
-            let browser = Arc::clone(&state.browser);
-            let project_for_agent = project.clone();
-            run_agent(
-                first_prompt,
-                attachments,
-                move |text, atts, round_progress| {
-                    let browser = Arc::clone(&browser);
-                    let project = project_for_agent.clone();
-                    async move {
-                        browser
-                            .ask_with_progress(text, project, atts, round_progress)
-                            .await
-                    }
-                },
-                &scoped,
-                policy,
-                state.configuration.maximum_tool_steps,
-                None,
-            )
-            .await
-        }
-    };
-
-    let reply = match reply_res {
-        Ok(reply) => reply,
-        Err(BrowserError::Timeout(error)) => {
-            state.stats.record(
-                504,
-                start_time.elapsed().as_millis() as u64,
-                prompt_chars,
-                stream,
-                &project,
-            );
-            return error_response(StatusCode::GATEWAY_TIMEOUT, error, "timeout");
-        }
-        Err(BrowserError::Unavailable(error)) => {
-            state.stats.record(
-                503,
-                start_time.elapsed().as_millis() as u64,
-                prompt_chars,
-                stream,
-                &project,
-            );
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                error,
-                "browser_unavailable",
-            );
-        }
-        Err(BrowserError::Upstream(error)) => {
-            state.stats.record(
-                502,
-                start_time.elapsed().as_millis() as u64,
-                prompt_chars,
-                stream,
-                &project,
-            );
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                format!("muse.ai browser error: {error}"),
-                "upstream_error",
-            );
-        }
-        // Unreachable in practice (`ask` never returns Busy — only the
-        // screenshot path does), but the enum requires the arm.
-        Err(BrowserError::Busy(error)) => {
-            state.stats.record(
-                503,
-                start_time.elapsed().as_millis() as u64,
-                prompt_chars,
-                stream,
-                &project,
-            );
-            return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "browser_busy");
-        }
-    };
-
-    state.stats.record(
-        200,
-        start_time.elapsed().as_millis() as u64,
-        prompt_chars,
-        stream,
-        &project,
-    );
-
-    // Record the finished turn (user prompt + final assistant reply, with
-    // media) in SQLite chat history. Only successful turns are recorded.
-    record_chat_turn(
-        &state,
-        &project,
-        &prompt,
-        user_media_json.as_deref(),
+    // The turn runs in a detached task: the handler awaits the outcome
+    // for its HTTP response, but dropping the handler (client
+    // disconnected, user navigated away mid-reply) never stops the
+    // turn — the task still finishes the ask, records the stats and
+    // the turn in SQLite, and only then lets its result go.
+    let turn = tokio::spawn(execute_turn(
+        state.clone(),
+        project,
+        send_prompt,
+        attachments,
+        prompt,
+        user_media_json,
         omitted_user,
-        &reply,
-        reply_to.as_deref(),
-    );
+        reply_to,
+        prompt_chars,
+        start_time,
+    ));
+    let reply = match turn.await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(failure)) => {
+            return error_response(failure.status, failure.message, failure.error_type);
+        }
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Chat turn failed unexpectedly.",
+                "server_error",
+            );
+        }
+    };
 
     Json(completion_object(&state.configuration.model_name, &reply)).into_response()
 }
@@ -2112,12 +2153,14 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
+    use std::time::Duration;
     use tempfile::tempdir;
     use tokio::sync::RwLock;
+    use tokio::sync::watch;
     use tower::ServiceExt;
 
     use crate::browser::{
-        AskReply, Attachment, BoxFuture, BrowserSnapshot, MediaItem, ProbeReport,
+        AskReply, Attachment, BoxFuture, BrowserClient, BrowserSnapshot, MediaItem, ProbeReport,
     };
 
     struct FakeBrowser;
@@ -2203,11 +2246,109 @@ mod tests {
         }
     }
 
+    /// Fake browser whose ask blocks until the test releases it, so a
+    /// test can disconnect mid-turn and still expect the turn recorded.
+    /// `started` fires when the ask begins; sending `true` on `release`
+    /// lets it finish. `watch` channels never lose a wake-up: a value
+    /// sent before the wait starts is seen at once.
+    struct GatedFakeBrowser {
+        started: watch::Sender<bool>,
+        release: watch::Sender<bool>,
+    }
+
+    impl GatedFakeBrowser {
+        fn new() -> (
+            Self,
+            watch::Receiver<bool>,
+            watch::Sender<bool>,
+            watch::Receiver<bool>,
+        ) {
+            let (started_sender, started_receiver) = watch::channel(false);
+            let (release_sender, release_receiver) = watch::channel(false);
+            (
+                Self {
+                    started: started_sender,
+                    release: release_sender.clone(),
+                },
+                started_receiver,
+                release_sender,
+                release_receiver,
+            )
+        }
+    }
+
+    impl BrowserClient for GatedFakeBrowser {
+        fn ask(
+            &self,
+            prompt: String,
+            project: String,
+            attachments: Vec<Attachment>,
+        ) -> BoxFuture<'_, Result<AskReply, BrowserError>> {
+            self.ask_with_progress(prompt, project, attachments, None)
+        }
+
+        fn ask_with_progress(
+            &self,
+            prompt: String,
+            project: String,
+            attachments: Vec<Attachment>,
+            progress: Option<mpsc::Sender<String>>,
+        ) -> BoxFuture<'_, Result<AskReply, BrowserError>> {
+            let _ = progress;
+            Box::pin(async move {
+                let _ = self.started.send(true);
+                let mut release = self.release.subscribe();
+                let _ = release.wait_for(|released| *released).await;
+                Ok(AskReply {
+                    text: format!("[{project}] echo: {prompt} ({} files)", attachments.len()),
+                    media: Vec::new(),
+                })
+            })
+        }
+
+        fn inspect(&self) -> BoxFuture<'_, Result<ProbeReport, BrowserError>> {
+            Box::pin(async move {
+                Ok(ProbeReport {
+                    counts: BTreeMap::from([("input".to_string(), 1)]),
+                    html_path: "probe.html".to_string(),
+                })
+            })
+        }
+
+        fn screenshot(&self) -> BoxFuture<'_, Result<Vec<u8>, BrowserError>> {
+            Box::pin(async move { Ok(vec![0xFF, 0xD8, 0xFF, 0xD9]) })
+        }
+
+        fn switch_account(
+            &self,
+            _account_id: &str,
+            _profile_dir: PathBuf,
+        ) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn snapshot(&self) -> BoxFuture<'_, BrowserSnapshot> {
+            Box::pin(async move {
+                BrowserSnapshot {
+                    ready: true,
+                    start_error: None,
+                    current_project: Some("default".to_string()),
+                    isolation_warning: None,
+                    switching: false,
+                }
+            })
+        }
+
+        fn queue_depth(&self) -> usize {
+            0
+        }
+    }
+
     /// API key `test_application` configures, assembled in parts so the literal
     /// never appears in one piece in this file's test code.
     const TEST_API_KEY: &str = concat!("secret", "-key");
 
-    fn test_application(directory: &Path) -> Router {
+    fn test_state(directory: &Path, browser: Arc<dyn BrowserClient>) -> ApplicationState {
         let configuration = Config {
             bridge_key: TEST_API_KEY.to_string(),
             host: "127.0.0.1".to_string(),
@@ -2227,17 +2368,24 @@ mod tests {
         let database = crate::db::Database::open(&directory.join("bridge.db"), directory).unwrap();
         let store = Arc::new(ProjectStore::new(Arc::clone(&database)));
         let accounts = Arc::new(AccountStore::new(Arc::clone(&database), directory));
-        let state = ApplicationState::new(
+        ApplicationState::new(
             configuration,
-            Arc::new(FakeBrowser),
+            browser,
             store,
             accounts,
             Arc::clone(&database),
             None,
             directory.join("ui"),
             directory.to_path_buf(),
-        );
-        build_router(state)
+        )
+    }
+
+    fn test_application(directory: &Path) -> Router {
+        build_router(test_state(directory, Arc::new(FakeBrowser)))
+    }
+
+    fn test_application_with_browser(directory: &Path, browser: Arc<dyn BrowserClient>) -> Router {
+        build_router(test_state(directory, browser))
     }
 
     #[test]
@@ -2569,6 +2717,120 @@ mod tests {
         assert_eq!(chunks[2]["choices"][0]["delta"]["media"], json!([]));
         assert_eq!(chunks[2]["choices"][0]["finish_reason"], "stop");
         assert!(body.contains("data: [DONE]"), "unexpected SSE body: {body}");
+    }
+
+    #[tokio::test]
+    async fn stream_turn_survives_client_disconnect_and_is_recorded() {
+        let directory = tempdir().unwrap();
+        let (gated, mut started_receiver, release_sender, _release_receiver) =
+            GatedFakeBrowser::new();
+        let application = test_application_with_browser(directory.path(), Arc::new(gated));
+        let response = application
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ai/chat/completions")
+                    .header("authorization", format!("Bearer {TEST_API_KEY}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"project": "pong", "messages": [{"role": "user", "content": "Halo"}], "stream": true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // Wait until the ask is actually running, then drop the response
+        // mid-turn: this is the client going away.
+        let _ = started_receiver.wait_for(|started| *started).await;
+        drop(response);
+        // Let the turn finish in the background.
+        let _ = release_sender.send(true);
+        // The record lands shortly after the ask completes; poll the
+        // history endpoint instead of sleeping a fixed time.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let messages = loop {
+            let request = Request::builder()
+                .uri("/api/projects/pong/messages")
+                .header("authorization", format!("Bearer {TEST_API_KEY}"))
+                .body(Body::empty())
+                .unwrap();
+            let poll_response = application.clone().oneshot(request).await.unwrap();
+            assert_eq!(poll_response.status(), StatusCode::OK);
+            let bytes = poll_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            let rows = json["messages"].as_array().unwrap().clone();
+            if rows.len() == 2 || Instant::now() >= deadline {
+                break rows;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(messages.len(), 2, "turn must be recorded after disconnect");
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "Halo");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert!(
+            messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[pong] echo:"),
+            "unexpected reply: {}",
+            messages[1]["content"]
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_turn_survives_handler_drop_and_is_recorded() {
+        let directory = tempdir().unwrap();
+        let (gated, mut started_receiver, release_sender, _release_receiver) =
+            GatedFakeBrowser::new();
+        let state = test_state(directory.path(), Arc::new(gated));
+        let turn = tokio::spawn(execute_turn(
+            state.clone(),
+            "pong".to_string(),
+            "Halo".to_string(),
+            Vec::new(),
+            "Halo".to_string(),
+            None,
+            0,
+            None,
+            4,
+            Instant::now(),
+        ));
+        // Wait until the ask is running, then drop the handle: this is
+        // what happens when the HTTP handler is dropped on disconnect.
+        let _ = started_receiver.wait_for(|started| *started).await;
+        drop(turn);
+        let _ = release_sender.send(true);
+        // Poll the DB until the turn is recorded.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows = state.database.messages_for("pong", 10);
+            if rows.len() == 2 || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let rows = state.database.messages_for("pong", 10);
+        assert_eq!(
+            rows.len(),
+            2,
+            "turn must be recorded after the handler is gone"
+        );
+        assert_eq!(rows[0].role, "user");
+        assert_eq!(rows[0].content, "Halo");
+        assert_eq!(rows[1].role, "assistant");
+        assert!(
+            rows[1].content.contains("[pong] echo:"),
+            "unexpected reply: {}",
+            rows[1].content
+        );
     }
 
     #[test]
