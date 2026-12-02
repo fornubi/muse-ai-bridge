@@ -5,12 +5,12 @@ use std::time::UNIX_EPOCH;
 use serde::Serialize;
 use thiserror::Error;
 
-pub const MAX_READ_CHARS: usize = 20_000;
-pub const MAX_WRITE_BYTES: usize = 1_000_000;
+pub const MAXIMUM_READ_CHARS: usize = 20_000;
+pub const MAXIMUM_WRITE_BYTES: usize = 1_000_000;
 
 #[derive(Debug, Error)]
 #[error("{0}")]
-pub struct FsError(pub String);
+pub struct FilesystemError(pub String);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DirEntry {
@@ -23,38 +23,41 @@ pub struct DirEntry {
 
 /// Normalize a root-relative path. `""` means the root itself.
 /// Rejects absolute paths, drive letters, `..`, and NUL bytes.
-pub fn clean_path(raw: &str) -> Result<String, FsError> {
+pub fn clean_path(raw: &str) -> Result<String, FilesystemError> {
     if raw.contains('\0') {
-        return Err(FsError("invalid path".to_string()));
+        return Err(FilesystemError("invalid path".to_string()));
     }
     let normalized = raw.trim().replace('\\', "/");
     let parts: Vec<&str> = normalized
         .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
+        .filter(|segment| !segment.is_empty() && *segment != ".")
         .collect();
     if parts.contains(&"..") {
-        return Err(FsError("'..' is not allowed in paths".to_string()));
+        return Err(FilesystemError("'..' is not allowed in paths".to_string()));
     }
     if let Some(first) = parts.first()
         && first.contains(':')
     {
-        return Err(FsError("absolute paths are not allowed".to_string()));
+        return Err(FilesystemError(
+            "absolute paths are not allowed".to_string(),
+        ));
     }
     Ok(parts.join("/"))
 }
 
 #[derive(Debug, Clone)]
-pub struct LocalFS {
+pub struct LocalFilesystem {
     root: PathBuf,
 }
 
-impl LocalFS {
-    pub fn new(root: impl AsRef<Path>) -> Result<Self, FsError> {
+impl LocalFilesystem {
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, FilesystemError> {
         let raw = root.as_ref();
-        let canonical = dunce::canonicalize(raw)
-            .map_err(|_| FsError(format!("files root does not exist: {}", raw.display())))?;
+        let canonical = dunce::canonicalize(raw).map_err(|_| {
+            FilesystemError(format!("files root does not exist: {}", raw.display()))
+        })?;
         if !canonical.is_dir() {
-            return Err(FsError(format!(
+            return Err(FilesystemError(format!(
                 "files root does not exist: {}",
                 raw.display()
             )));
@@ -62,7 +65,7 @@ impl LocalFS {
         Ok(Self { root: canonical })
     }
 
-    fn resolve_inside(&self, rel_raw: &str) -> Result<PathBuf, FsError> {
+    fn resolve_inside(&self, rel_raw: &str) -> Result<PathBuf, FilesystemError> {
         let rel = clean_path(rel_raw)?;
         if rel.is_empty() {
             return Ok(self.root.clone());
@@ -72,45 +75,50 @@ impl LocalFS {
         // so symlinks pointing outside `self.root` are caught even for new files.
         let mut cur = self.root.clone();
         let parts: Vec<&str> = rel.split('/').collect();
-        let mut idx = 0;
-        while idx < parts.len() {
-            let next = cur.join(parts[idx]);
+        let mut index = 0;
+        while index < parts.len() {
+            let next = cur.join(parts[index]);
             if next.exists() || fs::symlink_metadata(&next).is_ok() {
                 cur = dunce::canonicalize(&next)
-                    .map_err(|_| FsError("path is outside the files root".to_string()))?;
+                    .map_err(|_| FilesystemError("path is outside the files root".to_string()))?;
                 if cur != self.root && !cur.starts_with(&self.root) {
-                    return Err(FsError("path is outside the files root".to_string()));
+                    return Err(FilesystemError(
+                        "path is outside the files root".to_string(),
+                    ));
                 }
-                idx += 1;
+                index += 1;
             } else {
                 break;
             }
         }
-        for part in &parts[idx..] {
+        for part in &parts[index..] {
             cur.push(part);
         }
         if cur != self.root && !cur.starts_with(&self.root) {
-            return Err(FsError("path is outside the files root".to_string()));
+            return Err(FilesystemError(
+                "path is outside the files root".to_string(),
+            ));
         }
         Ok(cur)
     }
 
-    fn require_inside(&self, rel_raw: &str) -> Result<PathBuf, FsError> {
+    fn require_inside(&self, rel_raw: &str) -> Result<PathBuf, FilesystemError> {
         if clean_path(rel_raw)?.is_empty() {
-            return Err(FsError(
+            return Err(FilesystemError(
                 "this needs a path inside the project folder, not the folder itself".to_string(),
             ));
         }
         self.resolve_inside(rel_raw)
     }
 
-    pub fn list(&self, path: &str) -> Result<Vec<DirEntry>, FsError> {
-        let p = self.resolve_inside(path)?;
-        if !p.is_dir() {
+    pub fn list(&self, path: &str) -> Result<Vec<DirEntry>, FilesystemError> {
+        let resolved_path = self.resolve_inside(path)?;
+        if !resolved_path.is_dir() {
             let label = if path.is_empty() { "/" } else { path };
-            return Err(FsError(format!("not a folder: {label}")));
+            return Err(FilesystemError(format!("not a folder: {label}")));
         }
-        let read_dir = fs::read_dir(&p).map_err(|e| FsError(format!("cannot read folder: {e}")))?;
+        let read_dir = fs::read_dir(&resolved_path)
+            .map_err(|error| FilesystemError(format!("cannot read folder: {error}")))?;
         let mut entries = Vec::new();
         for item in read_dir {
             let Ok(entry) = item else { continue };
@@ -121,8 +129,8 @@ impl LocalFS {
             let mtime = meta
                 .modified()
                 .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64())
+                .and_then(|modified_time| modified_time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs_f64())
                 .unwrap_or(0.0);
             entries.push(DirEntry {
                 name: entry.file_name().to_string_lossy().into_owned(),
@@ -141,118 +149,139 @@ impl LocalFS {
         Ok(entries)
     }
 
-    pub fn read(&self, path: &str) -> Result<(String, usize), FsError> {
-        let p = self.require_inside(path)?;
-        if !p.exists() {
-            return Err(FsError(format!("not found: {path}")));
+    pub fn read(&self, path: &str) -> Result<(String, usize), FilesystemError> {
+        let resolved_path = self.require_inside(path)?;
+        if !resolved_path.exists() {
+            return Err(FilesystemError(format!("not found: {path}")));
         }
-        if p.is_dir() {
-            return Err(FsError(format!("{path} is a folder; use list")));
+        if resolved_path.is_dir() {
+            return Err(FilesystemError(format!("{path} is a folder; use list")));
         }
-        let data = fs::read(&p).map_err(|e| FsError(format!("cannot read {path}: {e}")))?;
-        let len = data.len();
+        let data = fs::read(&resolved_path)
+            .map_err(|error| FilesystemError(format!("cannot read {path}: {error}")))?;
+        let length = data.len();
         let text = String::from_utf8(data)
-            .map_err(|_| FsError(format!("{path} is binary and cannot be shown")))?;
-        Ok((text, len))
+            .map_err(|_| FilesystemError(format!("{path} is binary and cannot be shown")))?;
+        Ok((text, length))
     }
 
-    pub fn write(&self, path: &str, content: &str) -> Result<usize, FsError> {
-        let p = self.require_inside(path)?;
+    pub fn write(&self, path: &str, content: &str) -> Result<usize, FilesystemError> {
+        let resolved_path = self.require_inside(path)?;
         let data = content.as_bytes();
-        if data.len() > MAX_WRITE_BYTES {
-            return Err(FsError(format!(
-                "content too large ({} bytes, max {MAX_WRITE_BYTES})",
+        if data.len() > MAXIMUM_WRITE_BYTES {
+            return Err(FilesystemError(format!(
+                "content too large ({} bytes, max {MAXIMUM_WRITE_BYTES})",
                 data.len()
             )));
         }
-        if p.is_dir() {
-            return Err(FsError(format!("{path} is a folder")));
+        if resolved_path.is_dir() {
+            return Err(FilesystemError(format!("{path} is a folder")));
         }
-        if let Some(parent) = p.parent() {
+        if let Some(parent) = resolved_path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| FsError(format!("cannot create parent dir: {e}")))?;
+                .map_err(|error| FilesystemError(format!("cannot create parent dir: {error}")))?;
         }
-        fs::write(&p, data).map_err(|e| FsError(format!("cannot write {path}: {e}")))?;
+        fs::write(&resolved_path, data)
+            .map_err(|error| FilesystemError(format!("cannot write {path}: {error}")))?;
         Ok(data.len())
     }
 
-    pub fn mkdir(&self, path: &str) -> Result<(), FsError> {
-        let p = self.resolve_inside(path)?;
-        fs::create_dir_all(&p).map_err(|e| FsError(format!("cannot create folder {path}: {e}")))
+    pub fn mkdir(&self, path: &str) -> Result<(), FilesystemError> {
+        let resolved_path = self.resolve_inside(path)?;
+        fs::create_dir_all(&resolved_path)
+            .map_err(|error| FilesystemError(format!("cannot create folder {path}: {error}")))
     }
 
-    pub fn move_path(&self, src: &str, dst: &str) -> Result<(), FsError> {
-        let s = self.require_inside(src)?;
-        let d = self.require_inside(dst)?;
-        if !s.exists() {
-            return Err(FsError(format!("not found: {src}")));
+    pub fn move_path(&self, source: &str, destination: &str) -> Result<(), FilesystemError> {
+        let source_path = self.require_inside(source)?;
+        let destination_path = self.require_inside(destination)?;
+        if !source_path.exists() {
+            return Err(FilesystemError(format!("not found: {source}")));
         }
-        if d.exists() {
-            return Err(FsError(format!("destination already exists: {dst}")));
+        if destination_path.exists() {
+            return Err(FilesystemError(format!(
+                "destination already exists: {destination}"
+            )));
         }
-        if let Some(parent) = d.parent() {
+        if let Some(parent) = destination_path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| FsError(format!("cannot create parent dir: {e}")))?;
+                .map_err(|error| FilesystemError(format!("cannot create parent dir: {error}")))?;
         }
-        if fs::rename(&s, &d).is_err() {
-            if s.is_dir() {
-                copy_dir_all(&s, &d)?;
-                fs::remove_dir_all(&s).map_err(|e| FsError(format!("cannot remove {src}: {e}")))?;
+        if fs::rename(&source_path, &destination_path).is_err() {
+            if source_path.is_dir() {
+                copy_dir_all(&source_path, &destination_path)?;
+                fs::remove_dir_all(&source_path)
+                    .map_err(|error| FilesystemError(format!("cannot remove {source}: {error}")))?;
             } else {
-                fs::copy(&s, &d).map_err(|e| FsError(format!("cannot copy {src}: {e}")))?;
-                fs::remove_file(&s).map_err(|e| FsError(format!("cannot remove {src}: {e}")))?;
+                fs::copy(&source_path, &destination_path)
+                    .map_err(|error| FilesystemError(format!("cannot copy {source}: {error}")))?;
+                fs::remove_file(&source_path)
+                    .map_err(|error| FilesystemError(format!("cannot remove {source}: {error}")))?;
             }
         }
         Ok(())
     }
 
-    pub fn copy(&self, src: &str, dst: &str) -> Result<(), FsError> {
-        let s = self.require_inside(src)?;
-        let d = self.require_inside(dst)?;
-        if !s.exists() {
-            return Err(FsError(format!("not found: {src}")));
+    pub fn copy(&self, source: &str, destination: &str) -> Result<(), FilesystemError> {
+        let source_path = self.require_inside(source)?;
+        let destination_path = self.require_inside(destination)?;
+        if !source_path.exists() {
+            return Err(FilesystemError(format!("not found: {source}")));
         }
-        if d.exists() {
-            return Err(FsError(format!("destination already exists: {dst}")));
+        if destination_path.exists() {
+            return Err(FilesystemError(format!(
+                "destination already exists: {destination}"
+            )));
         }
-        if let Some(parent) = d.parent() {
+        if let Some(parent) = destination_path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| FsError(format!("cannot create parent dir: {e}")))?;
+                .map_err(|error| FilesystemError(format!("cannot create parent dir: {error}")))?;
         }
-        if s.is_dir() {
-            copy_dir_all(&s, &d)?;
+        if source_path.is_dir() {
+            copy_dir_all(&source_path, &destination_path)?;
         } else {
-            fs::copy(&s, &d).map_err(|e| FsError(format!("cannot copy {src}: {e}")))?;
+            fs::copy(&source_path, &destination_path)
+                .map_err(|error| FilesystemError(format!("cannot copy {source}: {error}")))?;
         }
         Ok(())
     }
 
-    pub fn delete(&self, path: &str) -> Result<(), FsError> {
-        let p = self.require_inside(path)?;
-        let meta = fs::symlink_metadata(&p).map_err(|_| FsError(format!("not found: {path}")))?;
+    pub fn delete(&self, path: &str) -> Result<(), FilesystemError> {
+        let resolved_path = self.require_inside(path)?;
+        let meta = fs::symlink_metadata(&resolved_path)
+            .map_err(|_| FilesystemError(format!("not found: {path}")))?;
         if meta.is_dir() && !meta.file_type().is_symlink() {
-            fs::remove_dir_all(&p).map_err(|e| FsError(format!("cannot delete {path}: {e}")))?;
+            fs::remove_dir_all(&resolved_path)
+                .map_err(|error| FilesystemError(format!("cannot delete {path}: {error}")))?;
         } else {
-            fs::remove_file(&p).map_err(|e| FsError(format!("cannot delete {path}: {e}")))?;
+            fs::remove_file(&resolved_path)
+                .map_err(|error| FilesystemError(format!("cannot delete {path}: {error}")))?;
         }
         Ok(())
     }
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), FsError> {
-    fs::create_dir_all(dst)
-        .map_err(|e| FsError(format!("cannot create dir {}: {e}", dst.display())))?;
-    for entry in fs::read_dir(src).map_err(|e| FsError(format!("cannot read dir: {e}")))? {
-        let entry = entry.map_err(|e| FsError(format!("cannot read dir entry: {e}")))?;
+fn copy_dir_all(source: &Path, destination: &Path) -> Result<(), FilesystemError> {
+    fs::create_dir_all(destination).map_err(|error| {
+        FilesystemError(format!(
+            "cannot create dir {}: {error}",
+            destination.display()
+        ))
+    })?;
+    for entry in fs::read_dir(source)
+        .map_err(|error| FilesystemError(format!("cannot read dir: {error}")))?
+    {
+        let entry =
+            entry.map_err(|error| FilesystemError(format!("cannot read dir entry: {error}")))?;
         let ty = entry
             .file_type()
-            .map_err(|e| FsError(format!("cannot read file type: {e}")))?;
-        let target = dst.join(entry.file_name());
+            .map_err(|error| FilesystemError(format!("cannot read file type: {error}")))?;
+        let target = destination.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_all(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), target)
-                .map_err(|e| FsError(format!("cannot copy file: {e}")))?;
+                .map_err(|error| FilesystemError(format!("cannot copy file: {error}")))?;
         }
     }
     Ok(())
@@ -275,23 +304,25 @@ mod tests {
 
     #[test]
     fn localfs_crud_roundtrip() {
-        let dir = tempdir().unwrap();
-        let fs = LocalFS::new(dir.path()).unwrap();
+        let directory = tempdir().unwrap();
+        let filesystem = LocalFilesystem::new(directory.path()).unwrap();
 
-        fs.mkdir("sub").unwrap();
-        let written = fs.write("sub/hello.txt", "world").unwrap();
+        filesystem.mkdir("sub").unwrap();
+        let written = filesystem.write("sub/hello.txt", "world").unwrap();
         assert_eq!(written, 5);
 
-        let (text, size) = fs.read("sub/hello.txt").unwrap();
+        let (text, size) = filesystem.read("sub/hello.txt").unwrap();
         assert_eq!(text, "world");
         assert_eq!(size, 5);
 
-        fs.copy("sub/hello.txt", "sub/hello2.txt").unwrap();
-        fs.move_path("sub/hello2.txt", "sub/hello3.txt").unwrap();
-        let entries = fs.list("sub").unwrap();
+        filesystem.copy("sub/hello.txt", "sub/hello2.txt").unwrap();
+        filesystem
+            .move_path("sub/hello2.txt", "sub/hello3.txt")
+            .unwrap();
+        let entries = filesystem.list("sub").unwrap();
         assert_eq!(entries.len(), 2);
 
-        fs.delete("sub/hello3.txt").unwrap();
-        assert!(fs.read("sub/hello3.txt").is_err());
+        filesystem.delete("sub/hello3.txt").unwrap();
+        assert!(filesystem.read("sub/hello3.txt").is_err());
     }
 }

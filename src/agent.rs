@@ -6,10 +6,11 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::Regex;
 use thiserror::Error;
 
-use crate::localfs::{DirEntry, FsError, LocalFS, MAX_READ_CHARS, clean_path};
+use crate::browser::{AskReply, Attachment};
+use crate::localfs::{DirEntry, FilesystemError, LocalFilesystem, MAXIMUM_READ_CHARS, clean_path};
 
-pub const TOOL_OPS: &[&str] = &["list", "read", "write", "mkdir", "move", "copy", "delete"];
-pub const DEFAULT_FILE_OPS: &[&str] = &["list", "read", "write", "mkdir", "move", "copy"];
+pub const TOOL_OPERATIONS: &[&str] = &["list", "read", "write", "mkdir", "move", "copy", "delete"];
+pub const DEFAULT_FILE_OPERATIONS: &[&str] = &["list", "read", "write", "mkdir", "move", "copy"];
 
 const SENSITIVE_NAME_PATTERNS: &[&str] = &[
     ".env", ".env.*", "*.pem", "*.key", "*.p12", "id_rsa*", "*.kdbx",
@@ -48,21 +49,25 @@ pub struct ToolCall {
     pub body: Option<String>,
 }
 
-pub fn validate_file_ops(ops: &BTreeSet<String>) -> Result<(), String> {
-    let unknown: Vec<&str> = ops
+pub fn validate_file_operations(operations: &BTreeSet<String>) -> Result<(), String> {
+    let unknown: Vec<&str> = operations
         .iter()
         .map(String::as_str)
-        .filter(|op| !TOOL_OPS.contains(op))
+        .filter(|operation| !TOOL_OPERATIONS.contains(operation))
         .collect();
     if unknown.is_empty() {
         Ok(())
     } else {
-        Err(format!("unknown file ops: {}", unknown.join(", ")))
+        Err(format!("unknown file operations: {}", unknown.join(", ")))
     }
 }
 
-pub fn protocol_text(allowed_ops: &BTreeSet<String>, folder: &str) -> String {
-    let ops = allowed_ops.iter().cloned().collect::<Vec<_>>().join(", ");
+pub fn protocol_text(allowed_operations: &BTreeSet<String>, folder: &str) -> String {
+    let operations = allowed_operations
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
     let folder_label = if folder.is_empty() {
         "the root folder (all projects)"
     } else {
@@ -88,7 +93,7 @@ Rules:\n\
 - \"write\" replaces the whole file. Read the file first, then send the full new content.\n\
 - Put the content of \"write\" inside one fenced code block with the language name, for example\n\
   ```html ... ```, so indentation is kept exactly.\n\
-- Allowed tools: {ops}.\n\
+- Allowed tools: {operations}.\n\
 - When the task is finished, reply normally with no tool tags.\n\
 [End of project tools]\n"
     )
@@ -104,7 +109,7 @@ fn strip_code_fence(body: &str) -> String {
 }
 
 pub fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
-    if PROTOCOL_MARKERS.iter().any(|m| text.contains(m)) {
+    if PROTOCOL_MARKERS.iter().any(|marker| text.contains(marker)) {
         return Vec::new();
     }
     let mut calls = Vec::new();
@@ -114,11 +119,11 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
             attrs.insert(attr_cap[1].to_string(), attr_cap[2].to_string());
         }
         let name = attrs.remove("name").unwrap_or_default();
-        let body = caps.name("body").map(|m| {
-            let mut b = m.as_str();
-            b = b.strip_prefix('\n').unwrap_or(b);
-            b = b.strip_suffix('\n').unwrap_or(b);
-            strip_code_fence(b)
+        let body = caps.name("body").map(|capture| {
+            let mut body_text = capture.as_str();
+            body_text = body_text.strip_prefix('\n').unwrap_or(body_text);
+            body_text = body_text.strip_suffix('\n').unwrap_or(body_text);
+            strip_code_fence(body_text)
         });
         calls.push(ToolCall { name, attrs, body });
     }
@@ -126,23 +131,23 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
 }
 
 #[derive(Debug, Clone)]
-pub struct ScopedFS {
-    fs: LocalFS,
+pub struct ScopedFilesystem {
+    filesystem: LocalFilesystem,
     folder: String,
 }
 
-impl ScopedFS {
-    pub fn new(fs: LocalFS, folder: &str) -> Result<Self, FsError> {
+impl ScopedFilesystem {
+    pub fn new(filesystem: LocalFilesystem, folder: &str) -> Result<Self, FilesystemError> {
         Ok(Self {
-            fs,
+            filesystem,
             folder: clean_path(folder)?,
         })
     }
 
-    fn inside(&self, raw: &str) -> Result<String, FsError> {
+    fn inside(&self, raw: &str) -> Result<String, FilesystemError> {
         let rel = clean_path(raw)?;
         if rel.is_empty() {
-            return Err(FsError(
+            return Err(FilesystemError(
                 "this needs a path inside the project folder, not the folder itself".to_string(),
             ));
         }
@@ -153,60 +158,62 @@ impl ScopedFS {
         })
     }
 
-    pub fn list(&self, path: &str) -> Result<Vec<DirEntry>, FsError> {
+    pub fn list(&self, path: &str) -> Result<Vec<DirEntry>, FilesystemError> {
         let rel = clean_path(path)?;
         if !self.folder.is_empty() && !rel.is_empty() {
-            self.fs.list(&format!("{}/{rel}", self.folder))
+            self.filesystem.list(&format!("{}/{rel}", self.folder))
         } else if !self.folder.is_empty() {
-            self.fs.list(&self.folder)
+            self.filesystem.list(&self.folder)
         } else {
-            self.fs.list(&rel)
+            self.filesystem.list(&rel)
         }
     }
 
-    pub fn read(&self, path: &str) -> Result<(String, usize), FsError> {
-        self.fs.read(&self.inside(path)?)
+    pub fn read(&self, path: &str) -> Result<(String, usize), FilesystemError> {
+        self.filesystem.read(&self.inside(path)?)
     }
 
-    pub fn write(&self, path: &str, content: &str) -> Result<usize, FsError> {
-        self.fs.write(&self.inside(path)?, content)
+    pub fn write(&self, path: &str, content: &str) -> Result<usize, FilesystemError> {
+        self.filesystem.write(&self.inside(path)?, content)
     }
 
-    pub fn mkdir(&self, path: &str) -> Result<(), FsError> {
-        self.fs.mkdir(&self.inside(path)?)
+    pub fn mkdir(&self, path: &str) -> Result<(), FilesystemError> {
+        self.filesystem.mkdir(&self.inside(path)?)
     }
 
-    pub fn move_path(&self, src: &str, dst: &str) -> Result<(), FsError> {
-        self.fs.move_path(&self.inside(src)?, &self.inside(dst)?)
+    pub fn move_path(&self, source: &str, destination: &str) -> Result<(), FilesystemError> {
+        self.filesystem
+            .move_path(&self.inside(source)?, &self.inside(destination)?)
     }
 
-    pub fn copy(&self, src: &str, dst: &str) -> Result<(), FsError> {
-        self.fs.copy(&self.inside(src)?, &self.inside(dst)?)
+    pub fn copy(&self, source: &str, destination: &str) -> Result<(), FilesystemError> {
+        self.filesystem
+            .copy(&self.inside(source)?, &self.inside(destination)?)
     }
 
-    pub fn delete(&self, path: &str) -> Result<(), FsError> {
-        self.fs.delete(&self.inside(path)?)
+    pub fn delete(&self, path: &str) -> Result<(), FilesystemError> {
+        self.filesystem.delete(&self.inside(path)?)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Policy {
-    pub allowed_ops: BTreeSet<String>,
+    pub allowed_operations: BTreeSet<String>,
 }
 
 impl Policy {
-    pub fn new(allowed_ops: BTreeSet<String>) -> Result<Self, String> {
-        validate_file_ops(&allowed_ops)?;
-        Ok(Self { allowed_ops })
+    pub fn new(allowed_operations: BTreeSet<String>) -> Result<Self, String> {
+        validate_file_operations(&allowed_operations)?;
+        Ok(Self { allowed_operations })
     }
 
-    pub fn check_op(&self, op: &str) -> Result<(), ToolError> {
-        if !TOOL_OPS.contains(&op) {
-            return Err(ToolError(format!("unknown tool '{op}'")));
+    pub fn check_operation(&self, operation: &str) -> Result<(), ToolError> {
+        if !TOOL_OPERATIONS.contains(&operation) {
+            return Err(ToolError(format!("unknown tool '{operation}'")));
         }
-        if !self.allowed_ops.contains(op) {
+        if !self.allowed_operations.contains(operation) {
             return Err(ToolError(format!(
-                "tool '{op}' is turned off for this bridge"
+                "tool '{operation}' is turned off for this bridge"
             )));
         }
         Ok(())
@@ -231,12 +238,16 @@ impl Policy {
     }
 }
 
-fn attr<'a>(call: &'a ToolCall, name: &str, default: Option<&'a str>) -> Result<&'a str, ToolError> {
-    if let Some(v) = call.attrs.get(name) {
-        return Ok(v.as_str());
+fn attribute<'a>(
+    call: &'a ToolCall,
+    name: &str,
+    default: Option<&'a str>,
+) -> Result<&'a str, ToolError> {
+    if let Some(value) = call.attrs.get(name) {
+        return Ok(value.as_str());
     }
-    if let Some(d) = default {
-        return Ok(d);
+    if let Some(default_value) = default {
+        return Ok(default_value);
     }
     Err(ToolError(format!(
         "missing attribute '{name}' in <tool name=\"{}\">",
@@ -244,7 +255,11 @@ fn attr<'a>(call: &'a ToolCall, name: &str, default: Option<&'a str>) -> Result<
     )))
 }
 
-pub fn execute(call: &ToolCall, fs: &ScopedFS, policy: &Policy) -> String {
+pub fn execute_tool_call(
+    call: &ToolCall,
+    filesystem: &ScopedFilesystem,
+    policy: &Policy,
+) -> String {
     let mut label = if call.name.is_empty() {
         "?".to_string()
     } else {
@@ -252,19 +267,25 @@ pub fn execute(call: &ToolCall, fs: &ScopedFS, policy: &Policy) -> String {
     };
 
     let outcome: Result<String, String> = (|| {
-        policy.check_op(&call.name).map_err(|e| e.to_string())?;
+        policy
+            .check_operation(&call.name)
+            .map_err(|error| error.to_string())?;
         match call.name.as_str() {
             "list" => {
-                let path = clean_path(attr(call, "path", Some("")).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-                policy.check_path(&path).map_err(|e| e.to_string())?;
-                let entries = fs.list(&path).map_err(|e| e.to_string())?;
+                let path = clean_path(
+                    attribute(call, "path", Some("")).map_err(|error| error.to_string())?,
+                )
+                .map_err(|error| error.to_string())?;
+                policy
+                    .check_path(&path)
+                    .map_err(|error| error.to_string())?;
+                let entries = filesystem.list(&path).map_err(|error| error.to_string())?;
                 let lines: Vec<String> = entries
                     .into_iter()
-                    .map(|e| {
-                        let prefix = if e.kind == "dir" { "dir " } else { "file" };
-                        let suffix = if e.kind == "dir" { "/" } else { "" };
-                        format!("{prefix} {}{suffix}", e.name)
+                    .map(|entry| {
+                        let prefix = if entry.kind == "dir" { "dir " } else { "file" };
+                        let suffix = if entry.kind == "dir" { "/" } else { "" };
+                        format!("{prefix} {}{suffix}", entry.name)
                     })
                     .collect();
                 label = format!("list {}", if path.is_empty() { "/" } else { &path });
@@ -275,13 +296,16 @@ pub fn execute(call: &ToolCall, fs: &ScopedFS, policy: &Policy) -> String {
                 })
             }
             "read" => {
-                let path = clean_path(attr(call, "path", None).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-                policy.check_path(&path).map_err(|e| e.to_string())?;
-                let (mut text, size) = fs.read(&path).map_err(|e| e.to_string())?;
+                let path =
+                    clean_path(attribute(call, "path", None).map_err(|error| error.to_string())?)
+                        .map_err(|error| error.to_string())?;
+                policy
+                    .check_path(&path)
+                    .map_err(|error| error.to_string())?;
+                let (mut text, size) = filesystem.read(&path).map_err(|error| error.to_string())?;
                 let mut note = "";
-                if text.chars().count() > MAX_READ_CHARS {
-                    text = text.chars().take(MAX_READ_CHARS).collect();
+                if text.chars().count() > MAXIMUM_READ_CHARS {
+                    text = text.chars().take(MAXIMUM_READ_CHARS).collect();
                     note = " [truncated]";
                 }
                 label = format!("read {path}");
@@ -290,43 +314,64 @@ pub fn execute(call: &ToolCall, fs: &ScopedFS, policy: &Policy) -> String {
                 ))
             }
             "write" => {
-                let path = clean_path(attr(call, "path", None).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-                policy.check_path(&path).map_err(|e| e.to_string())?;
-                let written = fs
+                let path =
+                    clean_path(attribute(call, "path", None).map_err(|error| error.to_string())?)
+                        .map_err(|error| error.to_string())?;
+                policy
+                    .check_path(&path)
+                    .map_err(|error| error.to_string())?;
+                let written = filesystem
                     .write(&path, call.body.as_deref().unwrap_or(""))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|error| error.to_string())?;
                 label = format!("write {path}");
                 Ok(format!("ok: wrote {written} bytes to {path}"))
             }
             "mkdir" => {
-                let path = clean_path(attr(call, "path", None).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-                policy.check_path(&path).map_err(|e| e.to_string())?;
-                fs.mkdir(&path).map_err(|e| e.to_string())?;
+                let path =
+                    clean_path(attribute(call, "path", None).map_err(|error| error.to_string())?)
+                        .map_err(|error| error.to_string())?;
+                policy
+                    .check_path(&path)
+                    .map_err(|error| error.to_string())?;
+                filesystem.mkdir(&path).map_err(|error| error.to_string())?;
                 label = format!("mkdir {path}");
                 Ok(format!("ok: folder {path} ready"))
             }
-            op @ ("move" | "copy") => {
-                let src = clean_path(attr(call, "from", None).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-                let dst = clean_path(attr(call, "to", None).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-                policy.check_path(&src).map_err(|e| e.to_string())?;
-                policy.check_path(&dst).map_err(|e| e.to_string())?;
-                if op == "move" {
-                    fs.move_path(&src, &dst).map_err(|e| e.to_string())?;
+            operation @ ("move" | "copy") => {
+                let source =
+                    clean_path(attribute(call, "from", None).map_err(|error| error.to_string())?)
+                        .map_err(|error| error.to_string())?;
+                let destination =
+                    clean_path(attribute(call, "to", None).map_err(|error| error.to_string())?)
+                        .map_err(|error| error.to_string())?;
+                policy
+                    .check_path(&source)
+                    .map_err(|error| error.to_string())?;
+                policy
+                    .check_path(&destination)
+                    .map_err(|error| error.to_string())?;
+                if operation == "move" {
+                    filesystem
+                        .move_path(&source, &destination)
+                        .map_err(|error| error.to_string())?;
                 } else {
-                    fs.copy(&src, &dst).map_err(|e| e.to_string())?;
+                    filesystem
+                        .copy(&source, &destination)
+                        .map_err(|error| error.to_string())?;
                 }
-                label = format!("{op} {src} -> {dst}");
-                Ok(format!("ok: {op} {src} -> {dst}"))
+                label = format!("{operation} {source} -> {destination}");
+                Ok(format!("ok: {operation} {source} -> {destination}"))
             }
             "delete" => {
-                let path = clean_path(attr(call, "path", None).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-                policy.check_path(&path).map_err(|e| e.to_string())?;
-                fs.delete(&path).map_err(|e| e.to_string())?;
+                let path =
+                    clean_path(attribute(call, "path", None).map_err(|error| error.to_string())?)
+                        .map_err(|error| error.to_string())?;
+                policy
+                    .check_path(&path)
+                    .map_err(|error| error.to_string())?;
+                filesystem
+                    .delete(&path)
+                    .map_err(|error| error.to_string())?;
                 label = format!("delete {path}");
                 Ok(format!("ok: deleted {path}"))
             }
@@ -335,13 +380,13 @@ pub fn execute(call: &ToolCall, fs: &ScopedFS, policy: &Policy) -> String {
     })();
 
     match outcome {
-        Ok(res) => {
+        Ok(response) => {
             eprintln!("tool {label}: ok");
-            res
+            response
         }
-        Err(err) => {
+        Err(error) => {
             eprintln!("tool {label}: refused or failed");
-            format!("error: {err}")
+            format!("error: {error}")
         }
     }
 }
@@ -360,42 +405,53 @@ pub fn format_results(results: &[(ToolCall, String)]) -> String {
 
 pub async fn run_agent<F, Fut, E>(
     first_prompt: String,
+    first_attachments: Vec<Attachment>,
     mut submit: F,
-    fs: &ScopedFS,
+    filesystem: &ScopedFilesystem,
     policy: &Policy,
-    max_steps: usize,
-) -> Result<String, E>
+    maximum_steps: usize,
+) -> Result<AskReply, E>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<String, E>>,
+    F: FnMut(String, Vec<Attachment>) -> Fut,
+    Fut: Future<Output = Result<AskReply, E>>,
 {
-    let mut reply = submit(first_prompt).await?;
+    let mut reply = submit(first_prompt, first_attachments).await?;
     let mut previous: Option<Vec<ToolCall>> = None;
-    for _ in 0..max_steps {
-        let calls = parse_tool_calls(&reply);
+    for _ in 0..maximum_steps {
+        let calls = parse_tool_calls(&reply.text);
         if calls.is_empty() {
             return Ok(reply);
         }
         if previous.as_ref() == Some(&calls) {
             eprintln!("tool loop: Muse repeated the same calls; stopping");
-            return Ok(format!(
-                "{reply}\n\n[Stopped: Muse repeated the same tool calls.]"
-            ));
+            return Ok(AskReply {
+                text: format!(
+                    "{}\n\n[Stopped: Muse repeated the same tool calls.]",
+                    reply.text
+                ),
+                // Media (if any) came from an intermediate tool-step reply;
+                // only the final reply's media is kept.
+                media: Vec::new(),
+            });
         }
         previous = Some(calls.clone());
         let results: Vec<(ToolCall, String)> = calls
             .into_iter()
-            .map(|c| {
-                let res = execute(&c, fs, policy);
-                (c, res)
+            .map(|call| {
+                let response = execute_tool_call(&call, filesystem, policy);
+                (call, response)
             })
             .collect();
-        reply = submit(format_results(&results)).await?;
+        reply = submit(format_results(&results), Vec::new()).await?;
     }
-    if !parse_tool_calls(&reply).is_empty() {
-        return Ok(format!(
-            "{reply}\n\n[Stopped: the tool step limit was reached.]"
-        ));
+    if !parse_tool_calls(&reply.text).is_empty() {
+        return Ok(AskReply {
+            text: format!(
+                "{}\n\n[Stopped: the tool step limit was reached.]",
+                reply.text
+            ),
+            media: Vec::new(),
+        });
     }
     Ok(reply)
 }
@@ -429,36 +485,53 @@ def hi():
 
     #[test]
     fn policy_blocks_git_and_secrets() {
-        let ops = DEFAULT_FILE_OPS.iter().map(|s| (*s).to_string()).collect();
-        let policy = Policy::new(ops).unwrap();
+        let operations = DEFAULT_FILE_OPERATIONS
+            .iter()
+            .map(|operation| (*operation).to_string())
+            .collect();
+        let policy = Policy::new(operations).unwrap();
         assert!(policy.check_path(".git/config").is_err());
         assert!(policy.check_path("sub/.env.local").is_err());
         assert!(policy.check_path("cert.pem").is_err());
-        assert!(policy.check_op("delete").is_err());
+        assert!(policy.check_operation("delete").is_err());
         assert!(policy.check_path("src/main.rs").is_ok());
     }
 
     #[tokio::test]
     async fn run_agent_executes_tool_and_returns_final_reply() {
-        let dir = tempdir().unwrap();
-        let lfs = LocalFS::new(dir.path()).unwrap();
+        let directory = tempdir().unwrap();
+        let lfs = LocalFilesystem::new(directory.path()).unwrap();
         lfs.mkdir("proj").unwrap();
         lfs.write("proj/hello.txt", "abc").unwrap();
-        let scoped = ScopedFS::new(lfs, "proj").unwrap();
-        let ops = DEFAULT_FILE_OPS.iter().map(|s| (*s).to_string()).collect();
-        let policy = Policy::new(ops).unwrap();
+        let scoped = ScopedFilesystem::new(lfs, "proj").unwrap();
+        let operations = DEFAULT_FILE_OPERATIONS
+            .iter()
+            .map(|operation| (*operation).to_string())
+            .collect();
+        let policy = Policy::new(operations).unwrap();
 
         let mut step = 0usize;
         let final_reply = run_agent(
             "read hello.txt".to_string(),
-            |msg| {
+            Vec::new(),
+            |message, _attachments| {
                 step += 1;
                 async move {
                     if step == 1 {
-                        Ok::<_, String>("<tool name=\"read\" path=\"hello.txt\"/>".to_string())
+                        Ok::<_, String>(AskReply {
+                            text: "<tool name=\"read\" path=\"hello.txt\"/>".to_string(),
+                            media: Vec::new(),
+                        })
                     } else {
-                        assert!(msg.contains("--- hello.txt (3 bytes) ---\nabc"));
-                        Ok("Done reading!".to_string())
+                        assert!(message.contains("--- hello.txt (3 bytes) ---\nabc"));
+                        Ok(AskReply {
+                            text: "Done reading!".to_string(),
+                            media: vec![crate::browser::MediaItem {
+                                media_type: "image".to_string(),
+                                data_url: "data:image/png;base64,AAA=".to_string(),
+                                alt: None,
+                            }],
+                        })
                     }
                 }
             },
@@ -469,6 +542,9 @@ def hi():
         .await
         .unwrap();
 
-        assert_eq!(final_reply, "Done reading!");
+        assert_eq!(final_reply.text, "Done reading!");
+        // Only the final reply's media is kept.
+        assert_eq!(final_reply.media.len(), 1);
+        assert_eq!(final_reply.media[0].media_type, "image");
     }
 }

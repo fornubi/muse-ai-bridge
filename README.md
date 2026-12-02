@@ -1,6 +1,6 @@
 # Muse Bridge
 
-A local OpenAI-compatible API (`/v1/chat/completions`) that forwards requests to your
+A local OpenAI-compatible API (`/ai/chat/completions`) that forwards requests to your
 **muse.ai chat**, using a browser session that you log in to yourself.
 
 muse.ai does not provide an API key. This bridge does not use one. It drives the
@@ -8,7 +8,7 @@ chat page in a Chromium browser (via CDP), types each message, and returns the r
 The `BRIDGE_API_KEY` you set only protects this local server.
 
 ```
-your app / SDK / UI ──► http://127.0.0.1:8787/v1 ──► browser (your muse.ai login) ──► muse.ai chat
+your app / SDK / UI ──► http://127.0.0.1:8787/ai ──► browser (your muse.ai login) ──► muse.ai chat
 ```
 
 ## Requirements
@@ -52,7 +52,7 @@ The binary is `target\release\muse-bridge.exe`. The examples below use
 ## Use it
 
 ```bash
-curl http://127.0.0.1:8787/v1/chat/completions \
+curl http://127.0.0.1:8787/ai/chat/completions \
   -H "Authorization: Bearer <redacted>" \
   -H "Content-Type: application/json" \
   -d '{"messages":[{"role":"user","content":"Halo"}]}'
@@ -63,25 +63,129 @@ Python client (OpenAI SDK):
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="<redacted>")
+client = OpenAI(base_url="http://127.0.0.1:8787/ai", api_key="<redacted>")
 r = client.chat.completions.create(model="muse", messages=[{"role": "user", "content": "Hi"}])
 print(r.choices[0].message.content)
 ```
 
-For GUI tools, use Base URL `http://127.0.0.1:8787/v1`, the bridge key as the API key, and model `muse`.
+For GUI tools, use Base URL `http://127.0.0.1:8787/ai`, the bridge key as the API key, and model `muse`. (The legacy `/v1` base URL still works as an alias.)
+
+## Dashboard UI
+
+The dashboard at `/` is a static Nuxt build (Nuxt UI chat template),
+served by the Rust binary — no Node server at runtime.
+
+```powershell
+cd ui
+pnpm install
+pnpm dev        # development: http://localhost:3000/ (proxies /api and /ai to :8787)
+pnpm generate   # production build into ui/.output/public
+```
+
+After `pnpm generate`, start the bridge as usual (`cargo run -- serve`)
+and open http://127.0.0.1:8787/. If the UI was never built, `/`
+answers 503 with build instructions. The bridge key is set on the Config page and kept in the browser's localStorage.
 
 ## Endpoints
 
 | Route | Auth | Notes |
 | --- | --- | --- |
-| `POST /v1/chat/completions` | Bearer | Supports `stream: true`. Streaming sends the full reply in one SSE chunk. |
+| `POST /ai/chat/completions` | Bearer | Supports `stream: true`. Streaming sends the full reply in one SSE chunk. |
 | `GET /v1/models` | Bearer | Lists the configured model name, plus `muse:<project>` per project. |
 | `GET /health` | none | Reports whether the browser started. |
-| `GET /ui` | none | Dashboard: status, logs, projects, selectors, probe. |
+| `GET /` | none | Dashboard: status, logs, projects, selectors, probe. |
 
 Management API (all Bearer): `GET /api/status`, `GET /api/logs`,
 `GET /api/projects`, `PUT /api/projects/{id}`, `DELETE /api/projects/{id}`,
-`GET /api/config`, `PUT /api/selectors`, `POST /api/probe`.
+`GET /api/projects/{id}/messages?limit=N`, `GET /api/config`,
+`PUT /api/selectors`, `POST /api/probe`,
+`GET /api/accounts`, `POST /api/accounts`, `POST /api/accounts/{id}/switch`,
+`POST /api/accounts/{id}/login/start`, `POST /api/accounts/{id}/login/finish`,
+`POST /api/accounts/{id}/login/cancel`,
+`GET /api/monitor/screenshot`.
+
+## Storage (SQLite)
+
+Accounts, projects, non-secret config, selectors, request logs and chat
+history live in one SQLite database, `bridge.db`, next to `.env`
+(`rusqlite` with the `bundled` feature, WAL mode). The old JSON files
+(`projects.json`, `accounts.json`, `selectors.json`) are imported exactly
+once on first start and then no longer read; they may stay on disk as a
+backup. `BRIDGE_API_KEY` stays in `.env` and is never stored in the DB;
+browser login sessions stay in `profile/` / `profiles/<id>/`.
+
+- `GET /api/projects/{id}/messages?limit=N` returns the newest N turns
+  for a project (default 100, clamped to 1..=500) in chronological order:
+  `{"project", "thread_uuid", "messages": [{id, project_id, thread_uuid,
+  role, content, media, created_at}]}`. Every finished chat turn (user
+  prompt + final assistant reply, media included as data URLs) is
+  recorded there; the chat page loads it on open, so history survives a
+  reload. Media items whose data URL exceeds 16M chars (~12 MiB decoded)
+  are kept as an explicit placeholder (`data_url` empty +
+  `omitted_reason`) instead of being dropped silently.
+- `GET /api/logs` now reads the `logs` table (newest 1000 rows, kept
+  across restarts); `requests_total` / `errors_total` in `/api/status`
+  still reset per restart.
+- Non-secret config (`chat_url`, `model_name`, `reply_timeout`,
+  `settle_seconds`, `headless`) is seeded into the `config` table from
+  `.env` on first start; afterwards the DB is the runtime source, so a
+  later `.env` edit to one of these keys does not override the stored
+  value (delete that row in `bridge.db` to re-seed it).
+- The global identity instruction (`identity_instruction` in the `config`
+  table, edited on the Config page) is merged into the prompt sent on a
+  project's first turn, so muse.ai answers as that identity; it is never
+  stored as a chat message. Empty disables it.
+
+## Multiple accounts (multi-akun muse.ai)
+
+The bridge can use more than one muse.ai account, one at a time. Each
+account has its own browser profile folder; the active account owns the
+browser while the server runs. Switching accounts restarts the browser on
+the other profile — chats arriving during the restart are rejected with
+503, and `/api/status` reports `switching: true` until it finishes.
+
+New accounts can be added and logged in from the dashboard (user menu
+at the bottom left -> Tambah akun): a visible muse.ai login window opens
+for the new account. The CLI way still works:
+`PROFILE_DIR=profiles/<id> cargo run -- login`.
+
+Accounts live in the `accounts` table of `bridge.db` (the old
+`accounts.json` was imported once on first start):
+
+```json
+{
+  "active": "default",
+  "accounts": {
+    "default": { "name": "Default", "profile_dir": "profile" },
+    "pribadi": { "name": "Pribadi", "profile_dir": "profiles/pribadi" }
+  }
+}
+```
+
+The `default` account uses the existing `profile/` folder, so the current
+login keeps working with no migration. New accounts use `profiles/<id>/`.
+
+Add and log in to a second account (PowerShell):
+
+```powershell
+# 1. Log in with a visible browser; the session is saved to profiles/kedua
+$env:PROFILE_DIR = "profiles/kedua"; cargo run -- login
+# 2. Register the account (needs the server running), then switch to it:
+#    POST /api/accounts {"id": "kedua", "name": "Kedua"}
+#    POST /api/accounts/kedua/switch
+#    ...or pick it in the dashboard sidebar (Akun muse.ai).
+```
+
+`serve` always starts on the active account from `bridge.db`;
+`PROFILE_DIR` only steers `login` / `probe`. Switching back is the same
+call with `default`.
+
+Caveat: project → side-chat URLs in `bridge.db` belong to the account
+that created them. After switching to another account, a stored thread URL
+may not exist there, and the first chat for that project can fail. Fix it
+by deleting the project in the dashboard (its side chat on muse.ai is not
+deleted — the bridge just opens a fresh one) or by putting the new
+account's thread URL with `PUT /api/projects/{id}`.
 
 ## How a request is handled
 
@@ -93,7 +197,7 @@ Management API (all Bearer): `GET /api/status`, `GET /api/logs`,
 - The project is picked in this order: `X-Project` header, `project` field,
   `muse:<project>` model name, `@<project>` prefix on the latest user message,
   or the working directory under `FILES_ROOT`. Each project gets its own muse.ai
-  side chat, remembered in `projects.json`.
+  side chat, remembered in `bridge.db`.
 
 ## Selectors
 
@@ -195,7 +299,7 @@ bridge at folders you are comfortable sharing that way.
 | `HEADLESS` | `1` | Set to `0` to watch the browser. |
 | `REPLY_TIMEOUT` | `180` | Seconds to wait for a reply to start. |
 | `SETTLE_SECONDS` | `2.5` | Seconds of unchanged text before a reply counts as done. |
-| `PROFILE_DIR` | `profile` | Browser profile holding your login. |
+| `PROFILE_DIR` | `profile` | Browser profile for `login` / `probe`. `serve` follows the active account in `accounts.json` instead. |
 
 ## Test
 
@@ -213,5 +317,6 @@ test the real muse.ai page. Run `probe` and a real request to verify that.
 - Using a consumer web app through automation may violate muse.ai's terms of service,
   and the page layout can change at any time. Treat this as a personal, local tool.
 - `profile/` contains your logged-in session. Keep it private and do not commit it.
+- `profiles/` holds the other accounts' sessions. Same rule: private, never commit.
 - Rust-only since 2026-12-02: the original Python implementation was removed.
   Git history still holds it (`git show HEAD:muse_bridge.py`).

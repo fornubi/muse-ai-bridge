@@ -7,13 +7,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::Page;
+use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
+use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+use chromiumoxide::page::ScreenshotParams;
 use futures::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{RwLock, mpsc, oneshot};
 
+use crate::accounts::DEFAULT_ACCOUNT;
 use crate::config::{Config, DEFAULT_PROJECT};
 use crate::store::ProjectStore;
 
@@ -25,6 +29,10 @@ pub enum BrowserError {
     Unavailable(String),
     #[error("{0}")]
     Upstream(String),
+    /// The single browser worker is busy with a chat turn; a screenshot
+    /// must be skipped, not queued behind the reply.
+    #[error("{0}")]
+    Busy(String),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,25 +41,97 @@ pub struct ProbeReport {
     pub html_path: String,
 }
 
+/// One media item from a fresh muse.ai reply, carried as a data URL because
+/// muse.ai serves generated media only as in-page `blob:` URLs (no public
+/// https URL exists to hotlink or download server-side).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaItem {
+    /// `"image"`, `"audio"` or `"video"`.
+    #[serde(rename = "type")]
+    pub media_type: String,
+    /// `data:<mime>;base64,...` (mime taken from the blob).
+    pub data_url: String,
+    /// Title/alt text when the page provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+}
+
+/// What one `ask()` turn returns: the reply text plus any fresh media.
+#[derive(Debug, Clone, Default)]
+pub struct AskReply {
+    pub text: String,
+    pub media: Vec<MediaItem>,
+}
+
+/// A user file to attach to the muse.ai composer before the prompt is sent.
+/// Bytes travel as a data URL so the page itself can build a `File` for the
+/// hidden `input[type=file]` (no temp file on disk, no CDP file-input API).
+#[derive(Debug, Clone, Serialize)]
+pub struct Attachment {
+    pub data_url: String,
+    pub media_type: String,
+    pub filename: String,
+}
+
+/// Result of the attach-files JS: how many files landed in the file input.
+#[derive(Debug, Clone, Deserialize)]
+struct AttachResult {
+    attached: usize,
+    error: Option<String>,
+    #[serde(default)]
+    dbg: Option<String>,
+}
+
+/// One assistant message element plus whether it sits after the last user
+/// message in DOM order (i.e. it belongs to the current turn, not an older
+/// reply still rendering when we arrived).
+#[derive(Debug, Clone, Deserialize)]
+struct ReplyState {
+    text: String,
+    after_last_user: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BrowserSnapshot {
     pub ready: bool,
     pub start_error: Option<String>,
     pub current_project: Option<String>,
     pub isolation_warning: Option<String>,
+    /// True while the worker is restarting the browser on another
+    /// account's profile directory. Chats are rejected during the switch.
+    pub switching: bool,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait BrowserClient: Send + Sync {
-    fn ask(&self, prompt: String, project: String) -> BoxFuture<'_, Result<String, BrowserError>>;
+    fn ask(
+        &self,
+        prompt: String,
+        project: String,
+        attachments: Vec<Attachment>,
+    ) -> BoxFuture<'_, Result<AskReply, BrowserError>>;
     fn inspect(&self) -> BoxFuture<'_, Result<ProbeReport, BrowserError>>;
+    /// Capture the current page as a JPEG. Returns `BrowserError::Busy`
+    /// (without queueing) when a chat turn is running or queued, so a
+    /// monitor poll never waits out — or disturbs — a reply.
+    fn screenshot(&self) -> BoxFuture<'_, Result<Vec<u8>, BrowserError>>;
+    /// Restart the worker on another account's profile directory. While the
+    /// restart runs, `ask`/`inspect` answer Unavailable and `screenshot`
+    /// answers Busy; `snapshot().switching` is true.
+    fn switch_account(
+        &self,
+        account_id: &str,
+        profile_dir: PathBuf,
+    ) -> BoxFuture<'_, Result<(), String>>;
     fn snapshot(&self) -> BoxFuture<'_, BrowserSnapshot>;
     fn queue_depth(&self) -> usize;
 }
 
-const REPLY_TEXT_JS: &str = r#"
+const REPLY_STATE_JAVASCRIPT: &str = r#"
 (selector) => {
+  const users = Array.from(document.querySelectorAll("[data-message-role='user']"));
+  const lastUser = users.length ? users[users.length - 1] : null;
   const els = Array.from(document.querySelectorAll(selector));
   return els.map(root => {
     const BLOCK = new Set(['P','DIV','LI','BR','PRE','H1','H2','H3','H4','H5','H6','TR','UL','OL','BLOCKQUOTE']);
@@ -76,12 +156,130 @@ const REPLY_TEXT_JS: &str = r#"
       if (block && !out.endsWith('\n')) out += '\n';
     };
     walk(root, false);
-    return out.replace(/\n+$/, '');
+    let after = true;
+    if (lastUser) {
+      const pos = lastUser.compareDocumentPosition(root);
+      after = !!(pos & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    return { text: out.replace(/\n+$/, ''), after_last_user: after };
   });
 }
 "#;
 
-const FILL_INPUT_JS: &str = r#"
+/// Fresh media from the current turn: generated images (and videos, if the
+/// page ever presents one) live as `blob:` URLs inside presentation
+/// containers. Fetch each blob in-page and return it as a data URL.
+/// Only assistant messages positioned after the last user message count:
+/// older images stay on screen and their blob URLs can change when the page
+/// re-renders (observed live: a text-only turn otherwise reported the
+/// previous turn's 1920x1280 image as fresh). `known` holds blob URLs seen
+/// before this turn as a second guard. Audio has no bytes reachable from
+/// the DOM (custom player, no src/blob URL), so it is not returned here.
+const REPLY_MEDIA_JAVASCRIPT: &str = r#"
+async (selector, known) => {
+  const knownSet = new Set(known || []);
+  const out = [];
+  const users = Array.from(document.querySelectorAll("[data-message-role='user']"));
+  const lastUser = users.length ? users[users.length - 1] : null;
+  const isFreshRoot = (root) => {
+    if (!lastUser) return true;
+    const pos = lastUser.compareDocumentPosition(root);
+    return !!(pos & Node.DOCUMENT_POSITION_FOLLOWING);
+  };
+  const toDataUrl = async (blob) => {
+    return await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(new Error('read blob failed'));
+      r.readAsDataURL(blob);
+    });
+  };
+  const roots = Array.from(document.querySelectorAll(selector)).filter(isFreshRoot);
+  for (const root of roots) {
+    const imgs = root.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-image"] img[src^="blob:"]');
+    for (const img of imgs) {
+      const src = img.getAttribute('src');
+      if (!src || knownSet.has(src)) continue;
+      try {
+        const blob = await fetch(src).then(r => r.blob());
+        if (!blob || blob.size === 0 || blob.size > 20 * 1024 * 1024) continue;
+        const dataUrl = await toDataUrl(blob);
+        const btn = img.closest('button');
+        let alt = (btn && (btn.getAttribute('aria-label') || btn.getAttribute('title'))) || img.getAttribute('alt') || '';
+        alt = alt.replace(/^Open generated image\s*/i, '').trim();
+        out.push({ type: 'image', data_url: dataUrl, alt: alt || undefined });
+      } catch (e) { /* unreadable image: skip, keep the text reply */ }
+    }
+    const vids = root.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-video"] video[src^="blob:"]');
+    for (const v of vids) {
+      const src = v.getAttribute('src');
+      if (!src || knownSet.has(src)) continue;
+      try {
+        const blob = await fetch(src).then(r => r.blob());
+        if (!blob || blob.size === 0 || blob.size > 50 * 1024 * 1024) continue;
+        out.push({ type: 'video', data_url: await toDataUrl(blob), alt: undefined });
+      } catch (e) { /* skip */ }
+    }
+  }
+  return out.slice(0, 8);
+}
+"#;
+
+/// All blob: media URLs currently on screen (assistant messages only), used
+/// to snapshot "already seen" media before a turn starts.
+const MEDIA_SOURCES_JAVASCRIPT: &str = r#"
+(selector) => {
+  const srcs = new Set();
+  for (const root of document.querySelectorAll(selector)) {
+    root.querySelectorAll('img[src^="blob:"], video[src^="blob:"]').forEach(el => {
+      const s = el.getAttribute('src');
+      if (s) srcs.add(s);
+    });
+  }
+  return Array.from(srcs);
+}
+"#;
+
+/// Set user files into the composer's hidden `input[type=file]` via
+/// DataTransfer (the only `input[type=file]` on the page, no `accept`
+/// attribute). Bytes arrive as data URLs and are rebuilt into `File`
+/// objects in-page. Returns `{ attached, error }`.
+const ATTACH_FILES_JAVASCRIPT: &str = r#"
+async (files) => {
+  const input = document.querySelector('input[type=file]');
+  if (!input) return { attached: 0, error: 'no file input on page' };
+  const dt = new DataTransfer();
+  for (const f of files) {
+    try {
+      // Decode base64 in-page (atob), not via fetch(): fetching a data:
+      // URL is blocked on this page (observed live: fetch rejects), while
+      // blob: fetches for reply media work fine.
+      const m = f.data_url.match(/^data:([^;,]+);base64,([A-Za-z0-9+/=]+)$/);
+      if (!m) return { attached: 0, error: 'bad data URL: ' + f.filename };
+      const bin = atob(m[2]);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: f.media_type || m[1] });
+      dt.items.add(new File([blob], f.filename, { type: blob.type }));
+    } catch (e) {
+      return { attached: 0, error: 'could not read file: ' + f.filename };
+    }
+  }
+  // NOTE: read the count BEFORE dispatching events. The page's change
+  // handler reads the file and clears the input (standard clear-after-
+  // attach); input.files and dt.files share the list, so reading
+  // dt.files.length after dispatch reports 0 even on success.
+  const added = dt.items.length;
+  input.files = dt.files;
+  const attached = input.files ? input.files.length : 0;
+  const inputFiles = attached;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return { attached: attached, error: null, dbg: 'added=' + added + ' items=' + dt.items.length + ' inputFiles=' + inputFiles };
+}
+"#;
+
+const FILL_INPUT_JAVASCRIPT: &str = r#"
 (selector, text) => {
   const els = Array.from(document.querySelectorAll(selector));
   if (!els.length) return false;
@@ -113,7 +311,7 @@ const FILL_INPUT_JS: &str = r#"
 }
 "#;
 
-const CLICK_NEW_CHAT_FALLBACK_JS: &str = r#"
+const CLICK_NEW_CHAT_FALLBACK_JAVASCRIPT: &str = r#"
 () => {
   const roots = Array.from(document.querySelectorAll("[role='dialog'], [role='menu'], [data-radix-popper-content-wrapper], [data-slot='popover-content']"));
   const scope = roots.length ? roots : [document];
@@ -138,9 +336,12 @@ const CLICK_NEW_CHAT_FALLBACK_JS: &str = r#"
 "#;
 
 pub struct MuseBrowser {
-    cfg: Config,
+    configuration: Config,
     store: Arc<ProjectStore>,
     base_dir: PathBuf,
+    /// Account that owns the browser profile currently open. Thread URLs
+    /// captured by this browser are recorded under this account.
+    account_id: String,
     browser: Option<Browser>,
     page: Option<Page>,
     handler_task: Option<tokio::task::JoinHandle<()>>,
@@ -149,11 +350,12 @@ pub struct MuseBrowser {
 }
 
 impl MuseBrowser {
-    pub fn new(cfg: Config, store: Arc<ProjectStore>, base_dir: PathBuf) -> Self {
+    pub fn new(configuration: Config, store: Arc<ProjectStore>, base_dir: PathBuf) -> Self {
         Self {
-            cfg,
+            configuration,
             store,
             base_dir,
+            account_id: DEFAULT_ACCOUNT.to_string(),
             browser: None,
             page: None,
             handler_task: None,
@@ -163,12 +365,12 @@ impl MuseBrowser {
     }
 
     pub async fn open(&mut self, headless_override: Option<bool>) -> Result<(), String> {
-        let headless = headless_override.unwrap_or(self.cfg.headless);
-        fs::create_dir_all(&self.cfg.profile_dir)
-            .map_err(|e| format!("Cannot create profile dir: {e}"))?;
+        let headless = headless_override.unwrap_or(self.configuration.headless);
+        fs::create_dir_all(&self.configuration.profile_dir)
+            .map_err(|error| format!("Cannot create profile dir: {error}"))?;
 
         let mut builder = BrowserConfig::builder()
-            .user_data_dir(&self.cfg.profile_dir)
+            .user_data_dir(&self.configuration.profile_dir)
             .window_size(1280, 900);
 
         if !headless {
@@ -177,11 +379,11 @@ impl MuseBrowser {
 
         let config = builder
             .build()
-            .map_err(|e| format!("BrowserConfig error: {e}"))?;
+            .map_err(|error| format!("BrowserConfig error: {error}"))?;
 
         eprintln!(
             "Launching Chromium (headless={headless}, profile={})...",
-            self.cfg.profile_dir.display()
+            self.configuration.profile_dir.display()
         );
         let (browser, mut handler) =
             tokio::time::timeout(Duration::from_secs(20), Browser::launch(config))
@@ -189,7 +391,7 @@ impl MuseBrowser {
                 .map_err(|_| {
                     "Timed out launching Chromium (20s). Another Chrome/muse-bridge process may still be locking profile/; close it and try again.".to_string()
                 })?
-                .map_err(|e| format!("Failed to launch Chromium: {e}"))?;
+                .map_err(|error| format!("Failed to launch Chromium: {error}"))?;
 
         let handle = tokio::spawn(async move {
             while let Some(event) = handler.next().await {
@@ -200,20 +402,28 @@ impl MuseBrowser {
         });
 
         let pages = browser.pages().await.unwrap_or_default();
-        let page = if let Some(p) = pages.into_iter().next() {
-            p
+        let page = if let Some(first_page) = pages.into_iter().next() {
+            first_page
         } else {
             browser
                 .new_page("about:blank")
                 .await
-                .map_err(|e| format!("Failed to open page: {e}"))?
+                .map_err(|error| format!("Failed to open page: {error}"))?
         };
 
-        eprintln!("Loading {}...", self.cfg.chat_url);
-        match tokio::time::timeout(Duration::from_secs(20), page.goto(&self.cfg.chat_url)).await {
+        eprintln!("Loading {}...", self.configuration.chat_url);
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            page.goto(&self.configuration.chat_url),
+        )
+        .await
+        {
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                return Err(format!("Failed to navigate to {}: {e}", self.cfg.chat_url));
+            Ok(Err(error)) => {
+                return Err(format!(
+                    "Failed to navigate to {}: {error}",
+                    self.configuration.chat_url
+                ));
             }
             Err(_) => {
                 eprintln!("Warning: page load timed out after 20s, continuing anyway...");
@@ -236,6 +446,19 @@ impl MuseBrowser {
         }
     }
 
+    /// Close the current browser and open a fresh one on another profile
+    /// directory (account switch). The old profile is fully released before the
+    /// new browser starts, so no lock survives the switch. The current
+    /// project is reset: the new account has its own side chats.
+    pub async fn reopen(&mut self, profile_dir: PathBuf, account_id: String) -> Result<(), String> {
+        self.close().await;
+        self.current = None;
+        self.isolation_warning = None;
+        self.configuration.profile_dir = profile_dir;
+        self.account_id = account_id;
+        self.open(None).await
+    }
+
     fn page(&self) -> Result<&Page, BrowserError> {
         self.page
             .as_ref()
@@ -243,7 +466,7 @@ impl MuseBrowser {
     }
 
     async fn selectors(&self) -> BTreeMap<String, String> {
-        self.cfg.selectors.read().await.clone()
+        self.configuration.selectors.read().await.clone()
     }
 
     async fn page_url(&self) -> Result<String, BrowserError> {
@@ -251,19 +474,19 @@ impl MuseBrowser {
             .page()?
             .url()
             .await
-            .map_err(|e| BrowserError::Upstream(format!("Failed to get URL: {e}")))?;
+            .map_err(|error| BrowserError::Upstream(format!("Failed to get URL: {error}")))?;
         Ok(url.unwrap_or_default())
     }
 
     async fn count_selector(&self, selector: &str) -> Result<usize, BrowserError> {
-        let sel_json = serde_json::to_string(selector).unwrap();
-        let js = format!("document.querySelectorAll({sel_json}).length");
-        let val = self
+        let selector_json = serde_json::to_string(selector).unwrap();
+        let js = format!("document.querySelectorAll({selector_json}).length");
+        let value = self
             .page()?
             .evaluate(js)
             .await
-            .map_err(|e| BrowserError::Upstream(format!("evaluate error: {e}")))?;
-        Ok(val.into_value::<usize>().unwrap_or(0))
+            .map_err(|error| BrowserError::Upstream(format!("evaluate error: {error}")))?;
+        Ok(value.into_value::<usize>().unwrap_or(0))
     }
 
     async fn wait_for_input(&self, selector: &str) -> Result<(), BrowserError> {
@@ -281,15 +504,179 @@ impl MuseBrowser {
         }
     }
 
-    async fn reply_texts(&self, reply_selector: &str) -> Result<Vec<String>, BrowserError> {
-        let sel_json = serde_json::to_string(reply_selector).unwrap();
-        let js = format!("({REPLY_TEXT_JS})({sel_json})");
-        let res = self
+    async fn reply_states(&self, reply_selector: &str) -> Result<Vec<ReplyState>, BrowserError> {
+        let selector_json = serde_json::to_string(reply_selector).unwrap();
+        let js = format!("({REPLY_STATE_JAVASCRIPT})({selector_json})");
+        let response = self
             .page()?
             .evaluate(js)
             .await
-            .map_err(|e| BrowserError::Upstream(format!("reply_texts error: {e}")))?;
-        Ok(res.into_value::<Vec<String>>().unwrap_or_default())
+            .map_err(|error| BrowserError::Upstream(format!("reply_states error: {error}")))?;
+        Ok(response.into_value::<Vec<ReplyState>>().unwrap_or_default())
+    }
+
+    async fn reply_texts(&self, reply_selector: &str) -> Result<Vec<String>, BrowserError> {
+        Ok(self
+            .reply_states(reply_selector)
+            .await?
+            .into_iter()
+            .map(|state| state.text)
+            .collect())
+    }
+
+    /// Blob media URLs already on screen (assistant messages only).
+    async fn known_media_srcs(&self, reply_selector: &str) -> HashSet<String> {
+        let selector_json = serde_json::to_string(reply_selector).unwrap();
+        let js = format!("({MEDIA_SOURCES_JAVASCRIPT})({selector_json})");
+        let Ok(response) = self.page() else {
+            return HashSet::new();
+        };
+        response
+            .evaluate(js)
+            .await
+            .ok()
+            .and_then(|value| value.into_value::<Vec<String>>().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
+    /// Fresh media of the current turn, fetched in-page as data URLs.
+    /// Best-effort: a failure here must never lose the text reply.
+    /// Fresh media of the current turn, fetched in-page as data URLs.
+    /// Best-effort: a failure here must never lose the text reply.
+    /// Polls until the set is stable across two polls (1s apart, max ~6s):
+    /// the image element can appear after the text settles, and its blob
+    /// can be replaced by a larger version while it loads, so a single
+    /// snapshot may catch a thumbnail or miss the image entirely.
+    async fn reply_media(
+        &self,
+        reply_selector: &str,
+        before_media: &HashSet<String>,
+    ) -> Vec<MediaItem> {
+        let selector_json = serde_json::to_string(reply_selector).unwrap();
+        let known_json = serde_json::to_string(&before_media.iter().collect::<Vec<_>>()).unwrap();
+        let js = format!("({REPLY_MEDIA_JAVASCRIPT})({selector_json}, {known_json})");
+        let params = match EvaluateParams::builder()
+            .expression(js)
+            .await_promise(true)
+            .return_by_value(true)
+            .build()
+        {
+            Ok(p) => p,
+            Err(error) => {
+                eprintln!("reply_media: cannot build evaluate params: {error}");
+                return Vec::new();
+            }
+        };
+        let Ok(page) = self.page() else {
+            return Vec::new();
+        };
+        let mut last: Vec<MediaItem> = Vec::new();
+        let mut last_sig: Vec<(String, Option<String>, usize)> = Vec::new();
+        let mut polls = 0;
+        for _ in 0..6 {
+            let items: Vec<MediaItem> = match page.evaluate(params.clone()).await {
+                Ok(response) => response.into_value::<Vec<MediaItem>>().unwrap_or_default(),
+                Err(error) => {
+                    eprintln!("reply_media: evaluate failed: {error}");
+                    break;
+                }
+            };
+            // Signature: (type, alt, data URL length). A blob replaced by a
+            // larger version changes the length, so it keeps polling.
+            let sig: Vec<(String, Option<String>, usize)> = items
+                .iter()
+                .map(|media| {
+                    (
+                        media.media_type.clone(),
+                        media.alt.clone(),
+                        media.data_url.len(),
+                    )
+                })
+                .collect();
+            polls += 1;
+            // Two identical consecutive polls mean stable; always take at
+            // least two so a late-rendered image gets a chance to appear.
+            // (A text-only turn therefore costs ~1s here, not ~6s.)
+            let stable = polls >= 2 && sig == last_sig;
+            last = items;
+            last_sig = sig;
+            if stable {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        last
+    }
+
+    /// Put user files into the composer's hidden file input. Returns how
+    /// many files landed there.
+    async fn attach_files(&self, attachments: &[Attachment]) -> Result<usize, BrowserError> {
+        let files_json = serde_json::to_string(attachments).unwrap();
+        let js = format!("({ATTACH_FILES_JAVASCRIPT})({files_json})");
+        let params = EvaluateParams::builder()
+            .expression(js)
+            .await_promise(true)
+            .return_by_value(true)
+            .build()
+            .map_err(|error| {
+                BrowserError::Upstream(format!("attach_files: bad params: {error}"))
+            })?;
+        let response = self
+            .page()?
+            .evaluate(params)
+            .await
+            .map_err(|error| BrowserError::Upstream(format!("attach_files error: {error}")))?;
+        let out = response
+            .into_value::<AttachResult>()
+            .unwrap_or(AttachResult {
+                attached: 0,
+                error: Some("unparseable attach result".to_string()),
+                dbg: None,
+            });
+        if let Some(error) = out.error {
+            return Err(BrowserError::Upstream(format!("attach_files: {error}")));
+        }
+        if out.attached == 0 {
+            eprintln!(
+                "attach_files: input accepted nothing (dbg={})",
+                out.dbg.as_deref().unwrap_or("?")
+            );
+        }
+        Ok(out.attached)
+    }
+
+    /// Wait until the page looks idle: no busy (stop) indicator and the
+    /// assistant texts unchanged across two polls (500ms apart), up to 10s.
+    /// This is the stale-reply mitigation: without it, a `before` snapshot
+    /// taken while an older reply is still rendering lets that reply's
+    /// final text be mistaken for the fresh reply of the next turn.
+    async fn wait_for_quiescent(&self, reply_selector: &str, busy_selector: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut prev: Option<Vec<String>> = None;
+        let mut stable_polls = 0;
+        loop {
+            let busy = self.count_selector(busy_selector).await.unwrap_or(0) > 0;
+            let texts = self.reply_texts(reply_selector).await.unwrap_or_default();
+            if !busy {
+                if prev.as_ref() == Some(&texts) {
+                    stable_polls += 1;
+                    if stable_polls >= 2 {
+                        return;
+                    }
+                } else {
+                    stable_polls = 0;
+                }
+            } else {
+                stable_polls = 0;
+            }
+            prev = Some(texts);
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     fn is_echo(text: &str, prompt: &str) -> bool {
@@ -307,12 +694,19 @@ impl MuseBrowser {
         &self,
         reply_selector: &str,
         prompt: &str,
-        before: &HashSet<String>,
     ) -> Result<String, BrowserError> {
-        let texts = self.reply_texts(reply_selector).await?;
-        let fresh = texts
+        let states = self.reply_states(reply_selector).await?;
+        let fresh = states
             .into_iter()
-            .filter(|t| !t.is_empty() && !before.contains(t) && !Self::is_echo(t, prompt))
+            // Only messages after the last user message belong to this turn.
+            // An older reply that finishes rendering late sits before it and
+            // is ignored. NOTE: do NOT also filter on a `before` text set —
+            // a legitimate reply often repeats an earlier reply's exact text
+            // ("OK", "Ini dia gambarnya."), and the set would exclude the
+            // new reply forever (observed live: 504 on both text and image).
+            .filter(|state| state.after_last_user)
+            .map(|state| state.text)
+            .filter(|text| !text.is_empty() && !Self::is_echo(text, prompt))
             .last();
         Ok(fresh.unwrap_or_default())
     }
@@ -323,7 +717,7 @@ impl MuseBrowser {
             let moved = self
                 .page_url()
                 .await
-                .map(|u| u.trim_end_matches('/') != before)
+                .map(|url| url.trim_end_matches('/') != before)
                 .unwrap_or(false);
             let replies = self.count_selector(reply_selector).await.unwrap_or(1);
             if moved && replies == 0 {
@@ -336,22 +730,21 @@ impl MuseBrowser {
     async fn open_chat_for(
         &mut self,
         project: &str,
-        sel: &BTreeMap<String, String>,
+        selectors: &BTreeMap<String, String>,
     ) -> Result<(), BrowserError> {
         let entry = self.store.get(project);
-        let input_sel = sel.get("input").map(String::as_str).unwrap_or("");
-        let reply_sel = sel.get("reply").map(String::as_str).unwrap_or("");
-        let new_chat_sel = sel.get("new_chat").map(String::as_str).unwrap_or("");
+        let input_selector = selectors.get("input").map(String::as_str).unwrap_or("");
+        let reply_selector = selectors.get("reply").map(String::as_str).unwrap_or("");
+        let new_chat_selector = selectors.get("new_chat").map(String::as_str).unwrap_or("");
 
-        if let Some(url) = entry.as_ref().and_then(|e| e.url.as_ref()) {
+        if let Some(url) = entry.as_ref().and_then(|entry| entry.url.as_ref()) {
             let current_url = self.page_url().await?;
             if self.current.as_deref() != Some(project)
                 || current_url.trim_end_matches('/') != url.trim_end_matches('/')
             {
-                self.page()?
-                    .goto(url)
-                    .await
-                    .map_err(|e| BrowserError::Upstream(format!("goto {url} failed: {e}")))?;
+                self.page()?.goto(url).await.map_err(|error| {
+                    BrowserError::Upstream(format!("goto {url} failed: {error}"))
+                })?;
             }
         } else if self.current.as_deref() != Some(project) {
             let before = self.page_url().await?;
@@ -361,19 +754,29 @@ impl MuseBrowser {
             let btn_deadline = Instant::now() + Duration::from_secs(5);
             let mut found_btn = false;
             while Instant::now() < btn_deadline {
-                if self.count_selector(new_chat_sel).await.unwrap_or(0) > 0 {
+                if self.count_selector(new_chat_selector).await.unwrap_or(0) > 0 {
                     found_btn = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
 
-            if !found_btn && self.count_selector("[data-testid='hatch-chat-switcher-trigger']").await.unwrap_or(0) > 0 {
-                if let Ok(switcher) = self.page()?.find_element("[data-testid='hatch-chat-switcher-trigger']").await {
+            if !found_btn
+                && self
+                    .count_selector("[data-testid='hatch-chat-switcher-trigger']")
+                    .await
+                    .unwrap_or(0)
+                    > 0
+            {
+                if let Ok(switcher) = self
+                    .page()?
+                    .find_element("[data-testid='hatch-chat-switcher-trigger']")
+                    .await
+                {
                     let _ = switcher.click().await;
                     let pop_deadline = Instant::now() + Duration::from_secs(2);
                     while Instant::now() < pop_deadline {
-                        if self.count_selector(new_chat_sel).await.unwrap_or(0) > 0 {
+                        if self.count_selector(new_chat_selector).await.unwrap_or(0) > 0 {
                             found_btn = true;
                             break;
                         }
@@ -383,28 +786,42 @@ impl MuseBrowser {
             }
 
             if found_btn {
-                if let Ok(el) = self.page()?.find_element(new_chat_sel).await {
+                if let Ok(el) = self.page()?.find_element(new_chat_selector).await {
                     let _ = el.click().await;
                 }
-                self.wait_for_url_change(&before_trimmed, reply_sel, Duration::from_secs(10))
+                self.wait_for_url_change(&before_trimmed, reply_selector, Duration::from_secs(10))
                     .await;
             } else {
                 let clicked_fallback = self
                     .page()?
-                    .evaluate(format!("({CLICK_NEW_CHAT_FALLBACK_JS})()"))
+                    .evaluate(format!("({CLICK_NEW_CHAT_FALLBACK_JAVASCRIPT})()"))
                     .await
                     .ok()
-                    .and_then(|v| v.into_value::<bool>().ok())
+                    .and_then(|value| value.into_value::<bool>().ok())
                     .unwrap_or(false);
                 if clicked_fallback {
-                    self.wait_for_url_change(&before_trimmed, reply_sel, Duration::from_secs(10))
-                        .await;
+                    self.wait_for_url_change(
+                        &before_trimmed,
+                        reply_selector,
+                        Duration::from_secs(10),
+                    )
+                    .await;
                 } else if project != DEFAULT_PROJECT {
-                    self.page()?.goto(&self.cfg.chat_url).await.map_err(|e| {
-                        BrowserError::Upstream(format!("goto {} failed: {e}", self.cfg.chat_url))
-                    })?;
-                    self.wait_for_url_change(&before_trimmed, reply_sel, Duration::from_secs(10))
-                        .await;
+                    self.page()?
+                        .goto(&self.configuration.chat_url)
+                        .await
+                        .map_err(|error| {
+                            BrowserError::Upstream(format!(
+                                "goto {} failed: {error}",
+                                self.configuration.chat_url
+                            ))
+                        })?;
+                    self.wait_for_url_change(
+                        &before_trimmed,
+                        reply_selector,
+                        Duration::from_secs(10),
+                    )
+                    .await;
                 }
             }
 
@@ -412,13 +829,19 @@ impl MuseBrowser {
                 .store
                 .all()
                 .into_iter()
-                .filter(|p| p.id != project)
-                .filter_map(|p| p.entry.url.map(|u| u.trim_end_matches('/').to_string()))
+                .filter(|other_project| other_project.id != project)
+                .filter_map(|other_project| {
+                    other_project
+                        .entry
+                        .url
+                        .map(|url| url.trim_end_matches('/').to_string())
+                })
                 .collect();
             let now = self.page_url().await?;
             let now_trimmed = now.trim_end_matches('/');
-            let reply_count = self.count_selector(reply_sel).await.unwrap_or(0);
-            let blocked = owned.contains(now_trimmed) || (project != DEFAULT_PROJECT && reply_count > 0);
+            let reply_count = self.count_selector(reply_selector).await.unwrap_or(0);
+            let blocked =
+                owned.contains(now_trimmed) || (project != DEFAULT_PROJECT && reply_count > 0);
             if blocked {
                 return Err(BrowserError::Upstream(format!(
                     "could not open a new side chat for project '{project}': muse.ai is still on \
@@ -427,7 +850,7 @@ an existing conversation ({now_trimmed}). Check the new_chat selector on the Con
             }
         }
 
-        self.wait_for_input(input_sel).await?;
+        self.wait_for_input(input_selector).await?;
         self.current = Some(project.to_string());
         Ok(())
     }
@@ -436,7 +859,7 @@ an existing conversation ({now_trimmed}). Check the new_chat selector on the Con
         if self
             .store
             .get(project)
-            .and_then(|e| e.url)
+            .and_then(|entry| entry.url)
             .is_some()
         {
             return;
@@ -445,13 +868,14 @@ an existing conversation ({now_trimmed}). Check the new_chat selector on the Con
             return;
         };
         let url = raw_url.trim_end_matches('/').to_string();
-        let base = self.cfg.chat_url.trim_end_matches('/');
-        let taken = self.store.all().into_iter().any(|p| {
-            p.id != project
-                && p.entry
+        let base = self.configuration.chat_url.trim_end_matches('/');
+        let taken = self.store.all().into_iter().any(|other_project| {
+            other_project.id != project
+                && other_project
+                    .entry
                     .url
                     .as_deref()
-                    .map(|u| u.trim_end_matches('/') == url)
+                    .map(|url| url.trim_end_matches('/') == url)
                     .unwrap_or(false)
         });
         if url == base || taken {
@@ -461,30 +885,50 @@ Check the new_chat selector on the Config page, then probe."
             ));
             return;
         }
-        self.store.set_url(project, &url);
+        self.store.set_url(project, &url, &self.account_id);
         self.isolation_warning = None;
     }
 
-    pub async fn ask(&mut self, prompt: &str, project: &str) -> Result<String, BrowserError> {
-        let sel = self.selectors().await;
-        self.open_chat_for(project, &sel).await?;
+    pub async fn ask(
+        &mut self,
+        prompt: &str,
+        project: &str,
+        attachments: &[Attachment],
+    ) -> Result<AskReply, BrowserError> {
+        let selectors = self.selectors().await;
+        self.open_chat_for(project, &selectors).await?;
 
-        let input_sel = sel.get("input").map(String::as_str).unwrap_or("");
-        let send_sel = sel.get("send").map(String::as_str).unwrap_or("");
-        let reply_sel = sel.get("reply").map(String::as_str).unwrap_or("");
-        let busy_sel = sel.get("busy").map(String::as_str).unwrap_or("");
+        let input_selector = selectors.get("input").map(String::as_str).unwrap_or("");
+        let send_selector = selectors.get("send").map(String::as_str).unwrap_or("");
+        let reply_selector = selectors.get("reply").map(String::as_str).unwrap_or("");
+        let busy_selector = selectors.get("busy").map(String::as_str).unwrap_or("");
 
-        let before: HashSet<String> = self.reply_texts(reply_sel).await?.into_iter().collect();
+        // Stale-reply mitigation: wait for the page to settle before
+        // snapshotting, so an older reply cannot be mistaken for fresh.
+        self.wait_for_quiescent(reply_selector, busy_selector).await;
+
+        let before_media: HashSet<String> = self.known_media_srcs(reply_selector).await;
+
+        // Attach user files to the hidden file input BEFORE typing the
+        // prompt, so muse.ai receives them with this turn.
+        if !attachments.is_empty() {
+            let attached = self.attach_files(attachments).await?;
+            if attached == 0 {
+                return Err(BrowserError::Upstream(
+                    "Could not attach files: muse.ai file input did not accept them".to_string(),
+                ));
+            }
+        }
 
         // Fill input via JS (fast, preserves newlines)
-        let sel_json = serde_json::to_string(input_sel).unwrap();
+        let selector_json = serde_json::to_string(input_selector).unwrap();
         let text_json = serde_json::to_string(prompt).unwrap();
-        let fill_js = format!("({FILL_INPUT_JS})({sel_json}, {text_json})");
+        let fill_js = format!("({FILL_INPUT_JAVASCRIPT})({selector_json}, {text_json})");
         let filled = self
             .page()?
             .evaluate(fill_js)
             .await
-            .map_err(|e| BrowserError::Upstream(format!("fill input failed: {e}")))?
+            .map_err(|error| BrowserError::Upstream(format!("fill input failed: {error}")))?
             .into_value::<bool>()
             .unwrap_or(false);
         if !filled {
@@ -496,33 +940,32 @@ Check the new_chat selector on the Config page, then probe."
         // Click send button if found, otherwise press Enter on the last input element
         let send_els = self
             .page()?
-            .find_elements(send_sel)
+            .find_elements(send_selector)
             .await
             .unwrap_or_default();
         if let Some(last_send) = send_els.into_iter().last() {
             last_send
                 .click()
                 .await
-                .map_err(|e| BrowserError::Upstream(format!("send click failed: {e}")))?;
+                .map_err(|error| BrowserError::Upstream(format!("send click failed: {error}")))?;
         } else {
             let input_els = self
                 .page()?
-                .find_elements(input_sel)
+                .find_elements(input_selector)
                 .await
-                .map_err(|e| BrowserError::Upstream(format!("find input failed: {e}")))?;
+                .map_err(|error| BrowserError::Upstream(format!("find input failed: {error}")))?;
             if let Some(last_input) = input_els.into_iter().last() {
-                last_input
-                    .press_key("Enter")
-                    .await
-                    .map_err(|e| BrowserError::Upstream(format!("Enter key failed: {e}")))?;
+                last_input.press_key("Enter").await.map_err(|error| {
+                    BrowserError::Upstream(format!("Enter key failed: {error}"))
+                })?;
             }
         }
 
-        let deadline = Instant::now() + Duration::from_secs_f64(self.cfg.reply_timeout);
-        while self.fresh_reply(reply_sel, prompt, &before).await?.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs_f64(self.configuration.reply_timeout);
+        while self.fresh_reply(reply_selector, prompt).await?.is_empty() {
             if Instant::now() >= deadline {
                 let url = self.page_url().await.unwrap_or_default();
-                let count = self.count_selector(reply_sel).await.unwrap_or(0);
+                let count = self.count_selector(reply_selector).await.unwrap_or(0);
                 return Err(BrowserError::Timeout(format!(
                     "muse.ai did not start a reply in time (page {url}, {count} assistant messages on screen)"
                 )));
@@ -530,13 +973,13 @@ Check the new_chat selector on the Config page, then probe."
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
-        let settle = Duration::from_secs_f64(self.cfg.settle_seconds);
+        let settle = Duration::from_secs_f64(self.configuration.settle_seconds);
         let mut last = String::new();
         let mut stable_since = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let current = self.fresh_reply(reply_sel, prompt, &before).await?;
-            let busy = self.count_selector(busy_sel).await.unwrap_or(0) > 0;
+            let current = self.fresh_reply(reply_selector, prompt).await?;
+            let busy = self.count_selector(busy_selector).await.unwrap_or(0) > 0;
             let now = Instant::now();
             if current != last {
                 last = current;
@@ -555,22 +998,27 @@ Check the new_chat selector on the Config page, then probe."
         }
 
         self.remember_chat(project).await;
-        Ok(last)
+
+        // Media only exists as blob: URLs in the page; fetch it in-page
+        // right now, while the reply is still alive (reply_media polls
+        // until the set is stable, so late or upgrading images are caught).
+        let media = self.reply_media(reply_selector, &before_media).await;
+
+        Ok(AskReply { text: last, media })
     }
 
     pub async fn inspect(&self) -> Result<ProbeReport, BrowserError> {
         let html_path = self.base_dir.join("probe.html");
-        let content = self
-            .page()?
-            .content()
-            .await
-            .map_err(|e| BrowserError::Upstream(format!("Failed to read page HTML: {e}")))?;
-        fs::write(&html_path, content)
-            .map_err(|e| BrowserError::Upstream(format!("Failed to write probe.html: {e}")))?;
+        let content = self.page()?.content().await.map_err(|error| {
+            BrowserError::Upstream(format!("Failed to read page HTML: {error}"))
+        })?;
+        fs::write(&html_path, content).map_err(|error| {
+            BrowserError::Upstream(format!("Failed to write probe.html: {error}"))
+        })?;
 
-        let sel = self.selectors().await;
+        let selectors = self.selectors().await;
         let mut counts = BTreeMap::new();
-        for (name, selector) in &sel {
+        for (name, selector) in &selectors {
             let count = self.count_selector(selector).await.unwrap_or(0);
             counts.insert(name.clone(), count);
         }
@@ -589,10 +1037,10 @@ Check the new_chat selector on the Config page, then probe."
             {
                 let _ = switcher.click().await;
                 tokio::time::sleep(Duration::from_millis(700)).await;
-                if let Some(new_chat_sel) = sel.get("new_chat") {
+                if let Some(new_chat_selector) = selectors.get("new_chat") {
                     counts.insert(
                         "new_chat".to_string(),
-                        self.count_selector(new_chat_sel).await.unwrap_or(0),
+                        self.count_selector(new_chat_selector).await.unwrap_or(0),
                     );
                 }
                 if let Ok(pop_html) = self.page()?.content().await {
@@ -607,63 +1055,117 @@ Check the new_chat selector on the Config page, then probe."
             html_path: html_path.to_string_lossy().into_owned(),
         })
     }
+
+    /// Screenshot the live page as a JPEG (quality 60, viewport-sized).
+    /// Runs on the worker's own page only; callers must go through the
+    /// worker job channel so this never runs concurrently with `ask`.
+    pub async fn screenshot(&self) -> Result<Vec<u8>, BrowserError> {
+        let bytes = self
+            .page()?
+            .screenshot(
+                ScreenshotParams::builder()
+                    .format(CaptureScreenshotFormat::Jpeg)
+                    .quality(60)
+                    .build(),
+            )
+            .await
+            .map_err(|error| BrowserError::Upstream(format!("screenshot failed: {error}")))?;
+        Ok(bytes)
+    }
 }
 
 enum Job {
     Ask {
         prompt: String,
         project: String,
-        tx: oneshot::Sender<Result<String, BrowserError>>,
+        attachments: Vec<Attachment>,
+        sender: oneshot::Sender<Result<AskReply, BrowserError>>,
     },
     Inspect {
-        tx: oneshot::Sender<Result<ProbeReport, BrowserError>>,
+        sender: oneshot::Sender<Result<ProbeReport, BrowserError>>,
+    },
+    Screenshot {
+        sender: oneshot::Sender<Result<Vec<u8>, BrowserError>>,
+    },
+    /// Restart the browser on another account's profile directory.
+    Switch {
+        account_id: String,
+        profile_dir: PathBuf,
+        sender: oneshot::Sender<Result<(), String>>,
     },
     Shutdown {
-        tx: oneshot::Sender<()>,
+        sender: oneshot::Sender<()>,
     },
 }
 
 pub struct Worker {
-    tx: mpsc::Sender<Job>,
+    sender: mpsc::Sender<Job>,
     snapshot: Arc<RwLock<BrowserSnapshot>>,
     pending: Arc<AtomicUsize>,
     reply_timeout: Duration,
     ready_flag: Arc<AtomicBool>,
+    /// True while the worker task is inside a chat turn (`ask`). A
+    /// screenshot poll checks this first and answers Busy instead of
+    /// queueing behind the reply.
+    busy: Arc<AtomicBool>,
+    /// True while an account switch is in progress (set by the caller,
+    /// cleared by the worker task when the Switch job finishes). While
+    /// set, `ask`/`inspect` answer Unavailable instead of queueing.
+    switching: Arc<AtomicBool>,
 }
 
 impl Worker {
-    pub async fn start(cfg: Config, store: Arc<ProjectStore>, base_dir: PathBuf) -> Self {
-        let (tx, mut rx) = mpsc::channel::<Job>(64);
+    pub async fn start(
+        configuration: Config,
+        store: Arc<ProjectStore>,
+        base_dir: PathBuf,
+        account_id: String,
+    ) -> Self {
+        let (sender, mut receiver) = mpsc::channel::<Job>(64);
         let snapshot = Arc::new(RwLock::new(BrowserSnapshot::default()));
         let pending = Arc::new(AtomicUsize::new(0));
         let ready_flag = Arc::new(AtomicBool::new(false));
-        let reply_timeout = Duration::from_secs_f64(cfg.reply_timeout + 60.0);
+        let busy = Arc::new(AtomicBool::new(false));
+        let switching = Arc::new(AtomicBool::new(false));
+        let reply_timeout = Duration::from_secs_f64(configuration.reply_timeout + 60.0);
 
         let snap_clone = Arc::clone(&snapshot);
         let pending_clone = Arc::clone(&pending);
         let ready_clone = Arc::clone(&ready_flag);
-        let (init_tx, init_rx) = oneshot::channel::<()>();
+        let busy_clone = Arc::clone(&busy);
+        let switching_clone = Arc::clone(&switching);
+        let (init_sender, init_receiver) = oneshot::channel::<()>();
 
         tokio::spawn(async move {
-            let mut browser = MuseBrowser::new(cfg, store, base_dir);
-            if let Err(err) = browser.open(None).await {
+            let mut browser = MuseBrowser::new(configuration, store, base_dir);
+            browser.account_id = account_id;
+            if let Err(error) = browser.open(None).await {
                 let mut guard = snap_clone.write().await;
                 guard.ready = true;
-                guard.start_error = Some(err);
+                guard.start_error = Some(error);
                 ready_clone.store(true, Ordering::SeqCst);
-                let _ = init_tx.send(());
-                while let Some(job) = rx.recv().await {
+                let _ = init_sender.send(());
+                while let Some(job) = receiver.recv().await {
                     pending_clone.fetch_sub(1, Ordering::SeqCst);
-                    let msg = "Browser is not running. Run 'login' first.".to_string();
+                    let message = "Browser is not running. Run 'login' first.".to_string();
                     match job {
-                        Job::Ask { tx, .. } => {
-                            let _ = tx.send(Err(BrowserError::Unavailable(msg)));
+                        Job::Ask { sender, .. } => {
+                            let _ = sender.send(Err(BrowserError::Unavailable(message)));
                         }
-                        Job::Inspect { tx } => {
-                            let _ = tx.send(Err(BrowserError::Unavailable(msg)));
+                        Job::Inspect { sender } => {
+                            let _ = sender.send(Err(BrowserError::Unavailable(message)));
                         }
-                        Job::Shutdown { tx } => {
-                            let _ = tx.send(());
+                        Job::Screenshot { sender } => {
+                            let _ = sender.send(Err(BrowserError::Unavailable(message)));
+                        }
+                        Job::Switch { sender, .. } => {
+                            switching_clone.store(false, Ordering::SeqCst);
+                            let _ = sender.send(Err(
+                                "Browser is not running. Run 'login' first.".to_string()
+                            ));
+                        }
+                        Job::Shutdown { sender } => {
+                            let _ = sender.send(());
                             break;
                         }
                     }
@@ -677,30 +1179,90 @@ impl Worker {
                 guard.start_error = None;
             }
             ready_clone.store(true, Ordering::SeqCst);
-            let _ = init_tx.send(());
+            let _ = init_sender.send(());
 
-            while let Some(job) = rx.recv().await {
+            while let Some(job) = receiver.recv().await {
                 pending_clone.fetch_sub(1, Ordering::SeqCst);
                 match job {
                     Job::Ask {
                         prompt,
                         project,
-                        tx,
+                        attachments,
+                        sender,
                     } => {
-                        let res = browser.ask(&prompt, &project).await;
+                        busy_clone.store(true, Ordering::SeqCst);
+                        let response = browser.ask(&prompt, &project, &attachments).await;
+                        busy_clone.store(false, Ordering::SeqCst);
                         let mut guard = snap_clone.write().await;
                         guard.current_project = browser.current.clone();
                         guard.isolation_warning = browser.isolation_warning.clone();
                         drop(guard);
-                        let _ = tx.send(res);
+                        let _ = sender.send(response);
                     }
-                    Job::Inspect { tx } => {
-                        let res = browser.inspect().await;
-                        let _ = tx.send(res);
+                    Job::Inspect { sender } => {
+                        let response = browser.inspect().await;
+                        let _ = sender.send(response);
                     }
-                    Job::Shutdown { tx } => {
+                    Job::Screenshot { sender } => {
+                        let response = browser.screenshot().await;
+                        let _ = sender.send(response);
+                    }
+                    Job::Switch {
+                        account_id,
+                        profile_dir,
+                        sender,
+                    } => {
+                        {
+                            let mut guard = snap_clone.write().await;
+                            guard.switching = true;
+                            guard.ready = false;
+                        }
+                        let old_dir = browser.configuration.profile_dir.clone();
+                        let old_account = browser.account_id.clone();
+                        let response = match browser.reopen(profile_dir, account_id).await {
+                            Ok(()) => Ok(()),
+                            Err(error) => {
+                                // The old browser is already closed; try to
+                                // come back on the previous profile so the
+                                // server is not left browserless. The
+                                // switch still reports the original failure.
+                                eprintln!(
+                                    "Account switch failed ({error}); reopening previous profile..."
+                                );
+                                match browser.reopen(old_dir, old_account).await {
+                                    Ok(()) => Err(format!(
+                                        "{error} (browser kept running on the previous account)"
+                                    )),
+                                    Err(back_err) => {
+                                        eprintln!("Could not reopen previous profile: {back_err}");
+                                        Err(error)
+                                    }
+                                }
+                            }
+                        };
+                        {
+                            let mut guard = snap_clone.write().await;
+                            guard.switching = false;
+                            guard.ready = true;
+                            guard.current_project = None;
+                            // Only report a start error when the browser is
+                            // actually down; a failed switch that fell back
+                            // to the previous profile is still usable.
+                            guard.start_error = if browser.page.is_some() {
+                                None
+                            } else {
+                                response.clone().err()
+                            };
+                            if response.is_ok() {
+                                guard.isolation_warning = None;
+                            }
+                        }
+                        switching_clone.store(false, Ordering::SeqCst);
+                        let _ = sender.send(response);
+                    }
+                    Job::Shutdown { sender } => {
                         browser.close().await;
-                        let _ = tx.send(());
+                        let _ = sender.send(());
                         return;
                     }
                 }
@@ -709,14 +1271,16 @@ impl Worker {
             browser.close().await;
         });
 
-        let _ = tokio::time::timeout(Duration::from_secs(120), init_rx).await;
+        let _ = tokio::time::timeout(Duration::from_secs(120), init_receiver).await;
 
         Self {
-            tx,
+            sender,
             snapshot,
             pending,
             reply_timeout,
             ready_flag,
+            busy,
+            switching,
         }
     }
 
@@ -725,29 +1289,80 @@ impl Worker {
     }
 
     pub async fn shutdown(&self) {
-        let (tx, rx) = oneshot::channel();
-        if self.tx.send(Job::Shutdown { tx }).await.is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+        let (sender, receiver) = oneshot::channel();
+        if self.sender.send(Job::Shutdown { sender }).await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), receiver).await;
         }
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_item_json_shape_matches_api_contract() {
+        let item = MediaItem {
+            media_type: "image".to_string(),
+            data_url: "data:image/png;base64,iVBORw0KGgo=".to_string(),
+            alt: Some("kucing oranye".to_string()),
+        };
+        let json = serde_json::to_value(&item).unwrap();
+        assert_eq!(json["type"], "image");
+        assert_eq!(json["data_url"], "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(json["alt"], "kucing oranye");
+        // Round-trip from the shape the in-page JS returns (alt absent).
+        let back: MediaItem =
+            serde_json::from_str(r#"{"type":"audio","data_url":"data:audio/mp3;base64,AAA="}"#)
+                .unwrap();
+        assert_eq!(back.media_type, "audio");
+        assert_eq!(back.alt, None);
+    }
+
+    #[test]
+    fn busy_error_carries_its_message() {
+        let error = BrowserError::Busy("Browser is busy with a chat request.".to_string());
+        assert_eq!(error.to_string(), "Browser is busy with a chat request.");
+    }
+
+    #[test]
+    fn ask_reply_defaults_to_text_only() {
+        let reply = AskReply {
+            text: "halo".to_string(),
+            media: Vec::new(),
+        };
+        assert_eq!(reply.text, "halo");
+        assert!(reply.media.is_empty());
+    }
+}
+
 impl BrowserClient for Worker {
-    fn ask(&self, prompt: String, project: String) -> BoxFuture<'_, Result<String, BrowserError>> {
+    fn ask(
+        &self,
+        prompt: String,
+        project: String,
+        attachments: Vec<Attachment>,
+    ) -> BoxFuture<'_, Result<AskReply, BrowserError>> {
         Box::pin(async move {
             if !self.ready_flag.load(Ordering::SeqCst) {
                 return Err(BrowserError::Unavailable(
                     "Browser is still starting.".to_string(),
                 ));
             }
-            let (tx, rx) = oneshot::channel();
+            if self.switching.load(Ordering::SeqCst) {
+                return Err(BrowserError::Unavailable(
+                    "Browser is switching accounts, please retry in a moment.".to_string(),
+                ));
+            }
+            let (sender, receiver) = oneshot::channel();
             self.pending.fetch_add(1, Ordering::SeqCst);
             if self
-                .tx
+                .sender
                 .send(Job::Ask {
                     prompt,
                     project,
-                    tx,
+                    attachments,
+                    sender,
                 })
                 .await
                 .is_err()
@@ -757,8 +1372,8 @@ impl BrowserClient for Worker {
                     "Browser worker stopped.".to_string(),
                 ));
             }
-            match tokio::time::timeout(self.reply_timeout, rx).await {
-                Ok(Ok(res)) => res,
+            match tokio::time::timeout(self.reply_timeout, receiver).await {
+                Ok(Ok(response)) => response,
                 Ok(Err(_)) => Err(BrowserError::Upstream(
                     "Browser worker dropped request.".to_string(),
                 )),
@@ -769,20 +1384,110 @@ impl BrowserClient for Worker {
 
     fn inspect(&self) -> BoxFuture<'_, Result<ProbeReport, BrowserError>> {
         Box::pin(async move {
-            let (tx, rx) = oneshot::channel();
+            if self.switching.load(Ordering::SeqCst) {
+                return Err(BrowserError::Unavailable(
+                    "Browser is switching accounts, please retry in a moment.".to_string(),
+                ));
+            }
+            let (sender, receiver) = oneshot::channel();
             self.pending.fetch_add(1, Ordering::SeqCst);
-            if self.tx.send(Job::Inspect { tx }).await.is_err() {
+            if self.sender.send(Job::Inspect { sender }).await.is_err() {
                 self.pending.fetch_sub(1, Ordering::SeqCst);
                 return Err(BrowserError::Unavailable(
                     "Browser worker stopped.".to_string(),
                 ));
             }
-            match tokio::time::timeout(self.reply_timeout, rx).await {
-                Ok(Ok(res)) => res,
+            match tokio::time::timeout(self.reply_timeout, receiver).await {
+                Ok(Ok(response)) => response,
                 Ok(Err(_)) => Err(BrowserError::Upstream(
                     "Browser worker dropped probe.".to_string(),
                 )),
                 Err(_) => Err(BrowserError::Timeout("probe timed out".to_string())),
+            }
+        })
+    }
+
+    fn screenshot(&self) -> BoxFuture<'_, Result<Vec<u8>, BrowserError>> {
+        Box::pin(async move {
+            // Fast path: never queue a capture behind (or during) a chat
+            // turn. A monitor poll that arrives while the worker is busy
+            // answers Busy at once; the UI keeps showing the last frame.
+            // `pending` covers a chat job sent but not yet dequeued, when
+            // `busy` has not been set yet.
+            if self.switching.load(Ordering::SeqCst) {
+                return Err(BrowserError::Busy(
+                    "Browser is switching accounts.".to_string(),
+                ));
+            }
+            if self.busy.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) > 0 {
+                return Err(BrowserError::Busy(
+                    "Browser is busy with a chat request.".to_string(),
+                ));
+            }
+            let (sender, receiver) = oneshot::channel();
+            self.pending.fetch_add(1, Ordering::SeqCst);
+            if self.sender.send(Job::Screenshot { sender }).await.is_err() {
+                self.pending.fetch_sub(1, Ordering::SeqCst);
+                return Err(BrowserError::Unavailable(
+                    "Browser worker stopped.".to_string(),
+                ));
+            }
+            // Short timeout on purpose: if a chat turn slipped in between
+            // the check above and the send, this job waits in the channel
+            // until the turn ends — answer Busy-ish instead of hanging the
+            // poll for the whole reply.
+            match tokio::time::timeout(Duration::from_secs(15), receiver).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(_)) => Err(BrowserError::Upstream(
+                    "Browser worker dropped screenshot.".to_string(),
+                )),
+                Err(_) => Err(BrowserError::Timeout("screenshot timed out".to_string())),
+            }
+        })
+    }
+
+    fn switch_account(
+        &self,
+        account_id: &str,
+        profile_dir: PathBuf,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        // Own the id first: the returned future may only borrow `self`,
+        // not the caller's `&str`.
+        let account_id = account_id.to_string();
+        Box::pin(async move {
+            if self.switching.swap(true, Ordering::SeqCst) {
+                return Err("An account switch is already in progress.".to_string());
+            }
+            let (sender, receiver) = oneshot::channel();
+            self.pending.fetch_add(1, Ordering::SeqCst);
+            if self
+                .sender
+                .send(Job::Switch {
+                    account_id,
+                    profile_dir,
+                    sender,
+                })
+                .await
+                .is_err()
+            {
+                self.pending.fetch_sub(1, Ordering::SeqCst);
+                self.switching.store(false, Ordering::SeqCst);
+                return Err("Browser worker stopped.".to_string());
+            }
+            match tokio::time::timeout(Duration::from_secs(150), receiver).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(_)) => {
+                    // The worker dropped the request; nothing will clear
+                    // the flag for us.
+                    self.switching.store(false, Ordering::SeqCst);
+                    Err("Browser worker dropped the switch request.".to_string())
+                }
+                // The worker clears `switching` when the job finishes; the
+                // switch may still complete after this timeout.
+                Err(_) => Err(
+                    "Timed out switching accounts (150s). The switch may still finish; check /api/status."
+                        .to_string(),
+                ),
             }
         })
     }

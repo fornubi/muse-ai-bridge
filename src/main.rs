@@ -1,6 +1,8 @@
+mod accounts;
 mod agent;
 mod browser;
 mod config;
+mod db;
 mod localfs;
 mod server;
 mod store;
@@ -13,12 +15,15 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
+use tokio::sync::RwLock;
 
+use crate::accounts::AccountStore;
 use crate::agent::Policy;
 use crate::browser::{MuseBrowser, Worker};
 use crate::config::{Config, load_dotenv};
-use crate::localfs::LocalFS;
-use crate::server::{AppState, router};
+use crate::db::Database;
+use crate::localfs::LocalFilesystem;
+use crate::server::{ApplicationState, build_router};
 use crate::store::ProjectStore;
 
 #[derive(Parser)]
@@ -48,58 +53,116 @@ fn base_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-async fn cmd_login(cfg: Config, base: PathBuf) -> ExitCode {
-    let store = match ProjectStore::load(&cfg.projects_path) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            eprintln!("{e}");
+/// Open `bridge.db` (one-time JSON import happens inside), seed the
+/// non-secret runtime config from the `.env`-derived values when the table
+/// is empty, then apply the stored values back onto `configuration`: `.env` is the
+/// initial source, the DB is the runtime source afterwards, so a later
+/// `.env` edit to one of these keys does not override the stored value
+/// (delete that row in `bridge.db` to re-seed it). Selectors also come
+/// from the DB from here on.
+fn open_db_and_apply_config(
+    configuration: &mut Config,
+    base: &std::path::Path,
+) -> Result<Arc<Database>, String> {
+    let database = Database::open(&base.join("bridge.db"), base)?;
+    database.seed_config_if_empty(&[
+        ("chat_url", configuration.chat_url.clone()),
+        ("model_name", configuration.model_name.clone()),
+        ("reply_timeout", configuration.reply_timeout.to_string()),
+        ("settle_seconds", configuration.settle_seconds.to_string()),
+        (
+            "headless",
+            if configuration.headless {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            },
+        ),
+    ]);
+    if let Some(value) = database.config_get("chat_url") {
+        configuration.chat_url = value;
+    }
+    if let Some(value) = database.config_get("model_name") {
+        configuration.model_name = value;
+    }
+    if let Some(value) = database
+        .config_get("reply_timeout")
+        .and_then(|value| value.parse::<f64>().ok())
+    {
+        configuration.reply_timeout = value;
+    }
+    if let Some(value) = database
+        .config_get("settle_seconds")
+        .and_then(|value| value.parse::<f64>().ok())
+    {
+        configuration.settle_seconds = value;
+    }
+    if let Some(value) = database.config_get("headless") {
+        configuration.headless =
+            matches!(value.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    }
+    configuration.selectors = Arc::new(RwLock::new(database.selectors_all()));
+    Ok(database)
+}
+
+async fn command_login(mut configuration: Config, base: PathBuf) -> ExitCode {
+    let database = match open_db_and_apply_config(&mut configuration, &base) {
+        Ok(d) => d,
+        Err(error) => {
+            eprintln!("{error}");
             return ExitCode::FAILURE;
         }
     };
-    let mut browser = MuseBrowser::new(cfg.clone(), store, base);
-    if let Err(e) = browser.open(Some(false)).await {
-        eprintln!("Failed to open browser: {e}");
+    let store = Arc::new(ProjectStore::new(database));
+    let mut browser = MuseBrowser::new(configuration.clone(), store, base);
+    if let Err(error) = browser.open(Some(false)).await {
+        eprintln!("Failed to open browser: {error}");
         return ExitCode::FAILURE;
     }
     println!("A browser window is open. Log in to muse.ai there.");
-    println!("When you are logged in and can see the chat, press Enter here to save the session... ");
+    println!(
+        "When you are logged in and can see the chat, press Enter here to save the session... "
+    );
     let _ = tokio::task::spawn_blocking(|| {
         let mut line = String::new();
         let _ = io::stdin().lock().read_line(&mut line);
     })
     .await;
     browser.close().await;
-    println!("Session saved in {}", cfg.profile_dir.display());
+    println!("Session saved in {}", configuration.profile_dir.display());
     ExitCode::SUCCESS
 }
 
-async fn cmd_probe(cfg: Config, base: PathBuf) -> ExitCode {
-    let store = match ProjectStore::load(&cfg.projects_path) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            eprintln!("{e}");
+async fn command_probe(mut configuration: Config, base: PathBuf) -> ExitCode {
+    let database = match open_db_and_apply_config(&mut configuration, &base) {
+        Ok(d) => d,
+        Err(error) => {
+            eprintln!("{error}");
             return ExitCode::FAILURE;
         }
     };
-    let mut browser = MuseBrowser::new(cfg.clone(), store, base);
-    if let Err(e) = browser.open(None).await {
-        eprintln!("Failed to open browser: {e}");
+    let store = Arc::new(ProjectStore::new(database));
+    let mut browser = MuseBrowser::new(configuration.clone(), store, base);
+    if let Err(error) = browser.open(None).await {
+        eprintln!("Failed to open browser: {error}");
         return ExitCode::FAILURE;
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let selectors = cfg.selectors.read().await.clone();
+    let selectors = configuration.selectors.read().await.clone();
     let code = match browser.inspect().await {
         Ok(report) => {
             println!("Saved page HTML to {}", report.html_path);
             for (name, count) in report.counts {
-                let sel = selectors.get(&name).map(String::as_str).unwrap_or("");
-                println!("  {name:<9} matches={count:<3} selector={sel}");
+                let selector = selectors.get(&name).map(String::as_str).unwrap_or("");
+                println!("  {name:<9} matches={count:<3} selector={selector}");
             }
-            println!("If a count is 0 for 'input' or 'reply', edit selectors.json using probe.html.");
+            println!(
+                "If a count is 0 for 'input' or 'reply', edit selectors.json using probe.html."
+            );
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("Probe failed: {e}");
+        Err(error) => {
+            eprintln!("Probe failed: {error}");
             ExitCode::FAILURE
         }
     };
@@ -107,68 +170,101 @@ async fn cmd_probe(cfg: Config, base: PathBuf) -> ExitCode {
     code
 }
 
-async fn cmd_serve(cfg: Config, base: PathBuf) -> ExitCode {
-    let store = match ProjectStore::load(&cfg.projects_path) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            eprintln!("{e}");
+async fn command_serve(mut configuration: Config, base: PathBuf) -> ExitCode {
+    let database = match open_db_and_apply_config(&mut configuration, &base) {
+        Ok(d) => d,
+        Err(error) => {
+            eprintln!("{error}");
             return ExitCode::FAILURE;
         }
     };
+    let store = Arc::new(ProjectStore::new(Arc::clone(&database)));
+    let accounts = Arc::new(AccountStore::new(Arc::clone(&database), &base));
+    // The active account owns the browser profile: `serve` always starts
+    // on its folder. PROFILE_DIR only steers `login` / `probe`.
+    let active = accounts.active();
+    configuration.profile_dir = accounts.resolve_profile_dir(&active.profile_dir);
+    println!(
+        "Active account: {} ({})",
+        active.id,
+        configuration.profile_dir.display()
+    );
 
-    let worker = Arc::new(Worker::start(cfg.clone(), Arc::clone(&store), base).await);
-    if let Some(err) = worker.start_error().await {
-        eprintln!("Browser failed to start: {err}");
+    let ui_dir = base.join("ui").join(".output").join("public");
+    let worker = Arc::new(
+        Worker::start(
+            configuration.clone(),
+            Arc::clone(&store),
+            base.clone(),
+            active.id.clone(),
+        )
+        .await,
+    );
+    if let Some(error) = worker.start_error().await {
+        eprintln!("Browser failed to start: {error}");
         eprintln!("Run 'muse-bridge login' first, and check your Chromium installation.");
         return ExitCode::FAILURE;
     }
 
-    let agent = if !cfg.file_ops.is_empty() {
-        let fs = match LocalFS::new(&cfg.files_root) {
+    let agent = if !configuration.file_operations.is_empty() {
+        let filesystem = match LocalFilesystem::new(&configuration.files_root) {
             Ok(f) => f,
-            Err(e) => {
-                eprintln!("{e}. Check FILES_ROOT in .env.");
+            Err(error) => {
+                eprintln!("{error}. Check FILES_ROOT in .env.");
                 return ExitCode::FAILURE;
             }
         };
-        let policy = match Policy::new(cfg.file_ops.clone()) {
+        let policy = match Policy::new(configuration.file_operations.clone()) {
             Ok(p) => p,
-            Err(e) => {
-                eprintln!("{e}");
+            Err(error) => {
+                eprintln!("{error}");
                 return ExitCode::FAILURE;
             }
         };
-        let ops_list: Vec<String> = cfg.file_ops.iter().cloned().collect();
-        println!("File tools: {} ({})", cfg.files_root, ops_list.join(", "));
-        Some((fs, policy))
+        let operations_list: Vec<String> = configuration.file_operations.iter().cloned().collect();
+        println!(
+            "File tools: {} ({})",
+            configuration.files_root,
+            operations_list.join(", ")
+        );
+        Some((filesystem, policy))
     } else {
         None
     };
 
-    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let addr = format!("{}:{}", configuration.host, configuration.port);
     let listener = match TcpListener::bind(&addr).await {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("Failed to bind {addr}: {e}");
+        Err(error) => {
+            eprintln!("Failed to bind {addr}: {error}");
             return ExitCode::FAILURE;
         }
     };
 
     println!(
-        "Muse bridge on http://{}/v1  model={}",
-        addr, cfg.model_name
+        "Muse bridge on http://{}/ai  model={}",
+        addr, configuration.model_name
     );
-    println!("Dashboard: http://{}/ui", addr);
+    println!("Dashboard: http://{}/", addr);
 
-    let state = AppState::new(cfg, Arc::clone(&worker) as Arc<dyn crate::browser::BrowserClient>, store, agent);
-    let app = router(state);
+    let state = ApplicationState::new(
+        configuration,
+        Arc::clone(&worker) as Arc<dyn crate::browser::BrowserClient>,
+        store,
+        accounts,
+        database,
+        agent,
+        ui_dir,
+        base,
+    );
+    let application = build_router(state);
 
-    let res = axum::serve(listener, app)
+    let response = axum::serve(listener, application)
         .with_graceful_shutdown(shutdown_signal())
         .await;
     worker.shutdown().await;
-    if let Err(e) = res {
-        eprintln!("Server error: {e}");
+    if let Err(error) = response {
+        eprintln!("Server error: {error}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -189,17 +285,17 @@ async fn main() -> ExitCode {
     };
     load_dotenv(&env_path);
 
-    let cfg = match Config::from_env(&base) {
+    let configuration = match Config::from_env(&base) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("{e}");
+        Err(error) => {
+            eprintln!("{error}");
             return ExitCode::FAILURE;
         }
     };
 
     match cli.command.unwrap_or(Commands::Serve) {
-        Commands::Login => cmd_login(cfg, base).await,
-        Commands::Probe => cmd_probe(cfg, base).await,
-        Commands::Serve => cmd_serve(cfg, base).await,
+        Commands::Login => command_login(configuration, base).await,
+        Commands::Probe => command_probe(configuration, base).await,
+        Commands::Serve => command_serve(configuration, base).await,
     }
 }
