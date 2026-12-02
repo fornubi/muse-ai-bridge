@@ -219,6 +219,7 @@ defineShortcuts({
       collapsible
       resizable
       :menu="{ inset: true }"
+      :ui="{ footer: 'px-0' }"
       class="border-r-0 py-4 dark:[--ui-bg-elevated:var(--ui-color-neutral-900)]"
     >
       <template #header="{ collapsed }">
@@ -304,7 +305,7 @@ defineShortcuts({
       </template>
 
       <template #footer="{ collapsed }">
-        <div class="flex flex-col gap-2 px-1">
+        <div class="flex flex-col gap-2">
           <UDropdownMenu
             v-model:open="accountMenuOpen"
             :items="accountMenuItems"
@@ -334,7 +335,7 @@ defineShortcuts({
               <UIcon v-if="!collapsed" name="i-lucide-chevrons-up-down" class="size-4 text-muted shrink-0" />
             </button>
           </UDropdownMenu>
-          <span v-if="!collapsed && switching" class="text-xs text-muted">Mengganti akun, browser restart…</span>
+          <span v-if="!collapsed && switching" class="px-3 text-xs text-muted">Mengganti akun, browser restart…</span>
         </div>
       </template>
     </UDashboardSidebar>
