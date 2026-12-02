@@ -712,19 +712,29 @@ impl MuseBrowser {
         prompt: &str,
     ) -> Result<String, BrowserError> {
         let states = self.reply_states(reply_selector).await?;
-        let fresh = states
+        Ok(Self::combine_fresh_replies(states, prompt))
+    }
+
+    /// Join every fresh assistant bubble of this turn into one reply,
+    /// separated by a blank line. muse.ai sometimes answers one question
+    /// with two (or more) separate bubbles; taking only the last one
+    /// silently dropped the first (observed live: "kamu bisa apa?"
+    /// answered in two bubbles, the bridge showed only the second).
+    /// One bubble behaves exactly as before.
+    fn combine_fresh_replies(states: Vec<ReplyState>, prompt: &str) -> String {
+        // Only messages after the last user message belong to this turn.
+        // An older reply that finishes rendering late sits before it and
+        // is ignored. NOTE: do NOT also filter on a `before` text set —
+        // a legitimate reply often repeats an earlier reply's exact text
+        // ("OK", "Ini dia gambarnya."), and the set would exclude the
+        // new reply forever (observed live: 504 on both text and image).
+        let fresh: Vec<String> = states
             .into_iter()
-            // Only messages after the last user message belong to this turn.
-            // An older reply that finishes rendering late sits before it and
-            // is ignored. NOTE: do NOT also filter on a `before` text set —
-            // a legitimate reply often repeats an earlier reply's exact text
-            // ("OK", "Ini dia gambarnya."), and the set would exclude the
-            // new reply forever (observed live: 504 on both text and image).
             .filter(|state| state.after_last_user)
             .map(|state| state.text)
             .filter(|text| !text.is_empty() && !Self::is_echo(text, prompt))
-            .last();
-        Ok(fresh.unwrap_or_default())
+            .collect();
+        fresh.join("\n\n")
     }
 
     async fn wait_for_url_change(&self, before: &str, reply_selector: &str, timeout: Duration) {
@@ -1387,6 +1397,55 @@ mod tests {
         };
         assert_eq!(reply.text, "halo");
         assert!(reply.media.is_empty());
+    }
+
+    fn reply_state(text: &str, after_last_user: bool) -> ReplyState {
+        ReplyState {
+            text: text.to_string(),
+            after_last_user,
+        }
+    }
+
+    #[test]
+    fn two_fresh_bubbles_join_with_a_blank_line() {
+        let states = vec![
+            reply_state("jawaban lama", false),
+            reply_state("Banyak hal, terutama buat kerjaan coding kamu.", true),
+            reply_state("", true),
+            reply_state(
+                "Selain itu aku juga bisa baca dan ringkas Gmail kamu.",
+                true,
+            ),
+        ];
+        assert_eq!(
+            MuseBrowser::combine_fresh_replies(states, "kamu bisa apa?"),
+            "Banyak hal, terutama buat kerjaan coding kamu.\n\nSelain itu aku juga bisa baca dan ringkas Gmail kamu."
+        );
+    }
+
+    #[test]
+    fn single_fresh_bubble_is_returned_unchanged() {
+        let states = vec![reply_state("Hai! Po di sini.", true)];
+        assert_eq!(
+            MuseBrowser::combine_fresh_replies(states, "hai"),
+            "Hai! Po di sini."
+        );
+    }
+
+    #[test]
+    fn echo_bubbles_are_still_dropped() {
+        let states = vec![
+            reply_state("kamu bisa apa?", true),
+            reply_state("Bisa banyak hal.", true),
+        ];
+        assert_eq!(
+            MuseBrowser::combine_fresh_replies(states, "kamu bisa apa?"),
+            "Bisa banyak hal."
+        );
+        let echo_only = vec![reply_state("[Project tools] something", true)];
+        assert_eq!(MuseBrowser::combine_fresh_replies(echo_only, "hai"), "");
+        let empty: Vec<ReplyState> = Vec::new();
+        assert_eq!(MuseBrowser::combine_fresh_replies(empty, "hai"), "");
     }
 }
 
