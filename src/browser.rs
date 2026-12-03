@@ -81,6 +81,16 @@ struct FullSizeImage {
     preview_src: Option<String>,
 }
 
+/// What `AUDIO_CAPTURE_JAVASCRIPT` returns: the captured audio items plus
+/// whether every player was confirmed stopped afterwards.
+#[derive(Debug, Clone, Deserialize)]
+struct CapturedAudio {
+    #[serde(default)]
+    items: Vec<MediaItem>,
+    #[serde(default)]
+    all_stopped: bool,
+}
+
 /// What one `ask()` turn returns: the reply text plus any fresh media.
 #[derive(Debug, Clone, Default)]
 pub struct AskReply {
@@ -212,8 +222,9 @@ const REPLY_STATE_JAVASCRIPT: &str = r#"
 /// older images stay on screen and their blob URLs can change when the page
 /// re-renders (observed live: a text-only turn otherwise reported the
 /// previous turn's 1920x1280 image as fresh). `known` holds blob URLs seen
-/// before this turn as a second guard. Audio has no bytes reachable from
-/// the DOM (custom player, no src/blob URL), so it is not returned here.
+/// before this turn as a second guard. Audio is not returned here: its
+/// player creates the blob only when Play is pressed, so it is captured by
+/// `AUDIO_CAPTURE_JAVASCRIPT` instead (see `capture_reply_audio`).
 const REPLY_MEDIA_JAVASCRIPT: &str = r#"
 async (selector, known) => {
   const knownSet = new Set(known || []);
@@ -373,13 +384,144 @@ async (viewerSrc, previewSrc, known) => {
 }
 "#;
 
+/// Press Play on each fresh audio player and fetch the blob it creates:
+/// the audio player holds no bytes in the DOM until then (custom player, no
+/// `<audio>` tag, no src), so unlike images there is nothing to fetch
+/// before the button is pressed. Blobs created while a player loads are
+/// recorded by wrapping `URL.createObjectURL` (restored afterwards), so a
+/// detached Audio object still yields its URL; an `<audio>` element or any
+/// fresh blob: URL whose bytes sniff as audio is accepted the same way.
+/// Playback is stopped before moving on (pause the audio element when one
+/// exists, else press the toggle again) and the player must be back to its
+/// idle state. Returns `{ items, all_stopped }`; an item appears only when
+/// its blob was fetched and sniffed as audio. `known` holds blob URLs seen
+/// before this turn, so page icons are never mistaken for audio.
+const AUDIO_CAPTURE_JAVASCRIPT: &str = r#"
+async (selector, known) => {
+  const knownSet = new Set(known || []);
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const toDataUrl = async (blob) => {
+    return await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(new Error('read blob failed'));
+      r.readAsDataURL(blob);
+    });
+  };
+  const sniffAudioMime = async (blob) => {
+    if (blob.type && blob.type.startsWith('audio/')) return blob.type;
+    try {
+      const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+      const ascii = (at, length) => String.fromCharCode(...head.slice(at, at + length));
+      if (ascii(0, 3) === 'ID3' || (head[0] === 0xFF && (head[1] & 0xE0) === 0xE0)) return 'audio/mpeg';
+      if (ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WAVE') return 'audio/wav';
+      if (ascii(0, 4) === 'OggS') return 'audio/ogg';
+      if (head[0] === 0x1A && head[1] === 0x45 && head[2] === 0xDF && head[3] === 0xA3) return 'audio/webm';
+      if (ascii(4, 4) === 'ftyp') return 'audio/mp4';
+      if (ascii(0, 4) === 'fLaC') return 'audio/flac';
+    } catch (e) { /* unreadable head: not audio */ }
+    return null;
+  };
+  const users = Array.from(document.querySelectorAll("[data-message-role='user']"));
+  const lastUser = users.length ? users[users.length - 1] : null;
+  const isFreshRoot = (root) => {
+    if (!lastUser) return true;
+    const pos = lastUser.compareDocumentPosition(root);
+    return !!(pos & Node.DOCUMENT_POSITION_FOLLOWING);
+  };
+  const roots = Array.from(document.querySelectorAll(selector)).filter(isFreshRoot);
+  const containers = [];
+  for (const root of roots) {
+    for (const container of root.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-audio"]')) {
+      containers.push(container);
+    }
+  }
+  const out = [];
+  let allStopped = true;
+  const checkedSrcs = new Set();
+  const tryBlobUrl = async (url) => {
+    if (!url || checkedSrcs.has(url) || knownSet.has(url)) return null;
+    checkedSrcs.add(url);
+    try {
+      const candidate = await fetch(url).then((response) => response.blob());
+      const mime = candidate ? await sniffAudioMime(candidate) : null;
+      if (candidate && mime && candidate.size > 0 && candidate.size <= 20 * 1024 * 1024) {
+        return candidate.type === mime ? candidate : new Blob([candidate], { type: mime });
+      }
+    } catch (e) { /* unreadable blob: skip */ }
+    return null;
+  };
+  const createdBlobs = [];
+  const originalCreateObjectUrl = URL.createObjectURL.bind(URL);
+  URL.createObjectURL = (blob) => {
+    const url = originalCreateObjectUrl(blob);
+    createdBlobs.push(url);
+    return url;
+  };
+  try {
+    for (const container of containers.slice(0, 8)) {
+      const playButton = container.querySelector('button[aria-label="Putar"]');
+      if (!playButton) continue;
+      const beforeSrcs = new Set(Array.from(document.querySelectorAll('[src^="blob:"]')).map((el) => el.getAttribute('src')));
+      const createdBefore = createdBlobs.length;
+      playButton.click();
+      let blob = null;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        for (let i = createdBefore; i < createdBlobs.length; i++) {
+          blob = await tryBlobUrl(createdBlobs[i]);
+          if (blob) break;
+        }
+        if (blob) break;
+        for (const audio of document.querySelectorAll('audio[src^="blob:"]')) {
+          const src = audio.getAttribute('src');
+          if (!src || beforeSrcs.has(src)) continue;
+          blob = await tryBlobUrl(src);
+          if (blob) break;
+        }
+        if (blob) break;
+        for (const el of document.querySelectorAll('[src^="blob:"]')) {
+          const src = el.getAttribute('src');
+          if (!src || beforeSrcs.has(src)) continue;
+          blob = await tryBlobUrl(src);
+          if (blob) break;
+        }
+        if (blob) break;
+        await sleep(250);
+      }
+      const audioElement = container.querySelector('audio') || document.querySelector('audio');
+      if (audioElement) {
+        if (!audioElement.paused) audioElement.pause();
+        await sleep(300);
+        if (!audioElement.paused) allStopped = false;
+      } else {
+        const toggle = container.querySelector('button[aria-label="Jeda"]');
+        if (toggle) {
+          toggle.click();
+          await sleep(300);
+          if (container.querySelector('button[aria-label="Jeda"]')) allStopped = false;
+        }
+      }
+      if (blob) {
+        try {
+          out.push({ type: 'audio', data_url: await toDataUrl(blob), alt: undefined });
+        } catch (e) { /* unreadable blob: skip, keep the text reply */ }
+      }
+    }
+  } finally {
+    URL.createObjectURL = originalCreateObjectUrl;
+  }
+  return { items: out, all_stopped: allStopped };
+}
+"#;
+
 /// All blob: media URLs currently on screen (assistant messages only), used
 /// to snapshot "already seen" media before a turn starts.
 const MEDIA_SOURCES_JAVASCRIPT: &str = r#"
 (selector) => {
   const srcs = new Set();
   for (const root of document.querySelectorAll(selector)) {
-    root.querySelectorAll('img[src^="blob:"], video[src^="blob:"]').forEach(el => {
+    root.querySelectorAll('img[src^="blob:"], video[src^="blob:"], audio[src^="blob:"]').forEach(el => {
       const s = el.getAttribute('src');
       if (s) srcs.add(s);
     });
@@ -897,6 +1039,35 @@ impl MuseBrowser {
         upgraded
     }
 
+    /// One-shot audio pass over the fresh audio players: press Play on
+    /// each, capture the blob the player creates, then stop playback. Runs
+    /// once per turn, after `capture_full_size_media` — never inside the
+    /// polling loop. Best-effort: a missing blob (or a player that streams
+    /// without one) keeps the text reply, and a warning is logged when
+    /// stopping cannot be confirmed.
+    async fn capture_reply_audio(
+        &self,
+        reply_selector: &str,
+        before_media: &HashSet<String>,
+        mut media: Vec<MediaItem>,
+    ) -> Vec<MediaItem> {
+        let selector_json = serde_json::to_string(reply_selector).unwrap();
+        let known_json = serde_json::to_string(&before_media.iter().collect::<Vec<_>>()).unwrap();
+        let expression = format!("({AUDIO_CAPTURE_JAVASCRIPT})({selector_json}, {known_json})");
+        match self.evaluate_json::<CapturedAudio>(expression).await {
+            Some(captured) => {
+                if !captured.all_stopped {
+                    eprintln!("audio: could not confirm every audio player stopped after capture");
+                }
+                media.extend(captured.items);
+            }
+            None => {
+                eprintln!("audio: could not parse audio capture result");
+            }
+        }
+        media
+    }
+
     /// Store settled media bytes as files under the account Media directory.
     /// Each item keeps its inline data URL when storage fails, so a disk
     /// problem never loses the reply media.
@@ -1352,11 +1523,15 @@ Check the new_chat selector on the Config page, then probe."
         // right now, while the reply is still alive (reply_media polls
         // until the set is stable, so late or upgrading images are caught).
         // The viewer pass then upgrades each preview to its full-size
-        // image, and the bytes are stored as files under the account
-        // Media directory instead of inline base64.
+        // image, the audio pass presses Play on each fresh audio player
+        // to capture the blob it creates, and the bytes are stored as
+        // files under the account Media directory instead of inline base64.
         let media = self.reply_media(reply_selector, &before_media).await;
         let media = self
             .capture_full_size_media(reply_selector, &before_media, media)
+            .await;
+        let media = self
+            .capture_reply_audio(reply_selector, &before_media, media)
             .await;
         let media = self.store_media_files(media);
 
@@ -1743,6 +1918,25 @@ mod tests {
         // No viewer image: keep the preview.
         let missing = MuseBrowser::apply_full_size_image(preview.clone(), full_size_image(None, 0));
         assert_eq!(missing.data_url, preview.data_url);
+    }
+
+    #[test]
+    fn captured_audio_parses_items_and_stop_flag() {
+        let captured: CapturedAudio = serde_json::from_str(
+            r#"{"items":[{"type":"audio","data_url":"data:audio/mpeg;base64,AAA="}],"all_stopped":true}"#,
+        )
+        .unwrap();
+        assert_eq!(captured.items.len(), 1);
+        assert_eq!(captured.items[0].media_type, "audio");
+        assert!(captured.all_stopped);
+        let stopped_only: CapturedAudio =
+            serde_json::from_str(r#"{"items":[],"all_stopped":false}"#).unwrap();
+        assert!(stopped_only.items.is_empty());
+        assert!(!stopped_only.all_stopped);
+        // Missing fields default: no items, stopping unconfirmed.
+        let empty: CapturedAudio = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(empty.items.is_empty());
+        assert!(!empty.all_stopped);
     }
 
     #[test]

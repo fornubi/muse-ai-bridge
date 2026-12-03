@@ -186,6 +186,7 @@ function mediaTypeOf(item: BridgeMedia): string {
   }
   if (item.file) {
     const ext = item.file.split('.').pop()?.toLowerCase() ?? ''
+    if (ext === 'webm') return item.type === 'audio' ? 'audio/webm' : 'video/webm'
     return mediaTypeForExtension(ext)
   }
   return item.type === 'image' ? 'image/png' : item.type === 'audio' ? 'audio/mpeg' : 'video/mp4'

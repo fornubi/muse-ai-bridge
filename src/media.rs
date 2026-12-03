@@ -183,6 +183,10 @@ mod tests {
         assert_eq!(extension_for_mime("image/jpeg"), "jpg");
         assert_eq!(extension_for_mime("image/webp"), "webp");
         assert_eq!(extension_for_mime("audio/mpeg"), "mp3");
+        assert_eq!(extension_for_mime("audio/webm"), "webm");
+        assert_eq!(extension_for_mime("audio/mp4"), "m4a");
+        assert_eq!(extension_for_mime("audio/ogg"), "ogg");
+        assert_eq!(extension_for_mime("audio/wav"), "wav");
         assert_eq!(extension_for_mime("video/mp4"), "mp4");
         assert_eq!(extension_for_mime("image/x-custom"), "xcustom");
         assert_eq!(
