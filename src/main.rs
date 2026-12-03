@@ -4,6 +4,7 @@ mod browser;
 mod config;
 mod db;
 mod localfs;
+mod media;
 mod server;
 mod store;
 

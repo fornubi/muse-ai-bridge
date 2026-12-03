@@ -579,6 +579,7 @@ def hi():
                             media: vec![crate::browser::MediaItem {
                                 media_type: "image".to_string(),
                                 data_url: "data:image/png;base64,AAA=".to_string(),
+                                file: None,
                                 alt: None,
                             }],
                         })

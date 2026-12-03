@@ -33,6 +33,9 @@ use crate::db::{
     Database, LogEntry, MAXIMUM_STORED_MEDIA_CHARS, media_to_json, thread_uuid_of_url,
 };
 use crate::localfs::{LocalFilesystem, clean_path};
+use crate::media::{
+    MEDIA_DIRECTORY_NAME, content_type_for_extension, resolve_media_file, store_media_item_as_file,
+};
 use crate::store::{ProjectEntry, ProjectStore};
 
 static PROJECT_RE: LazyLock<Regex> =
@@ -219,6 +222,7 @@ pub fn build_router(state: ApplicationState) -> Router {
         .route("/api/selectors", put(api_put_selectors))
         .route("/api/probe", post(api_probe))
         .route("/api/monitor/screenshot", get(api_monitor_screenshot))
+        .route("/api/media/{*path}", get(api_media))
         .route("/api/accounts", get(api_accounts).post(api_add_account))
         .route("/api/accounts/{id}", delete(api_delete_account))
         .route("/api/accounts/{id}/switch", post(api_switch_account))
@@ -828,6 +832,37 @@ fn strip_quote_prefix(text: &str) -> &str {
     rest.trim_start_matches(['\n', '\r'])
 }
 
+/// Store user upload bytes as files under the active account Media
+/// directory. Best-effort: any failure keeps the inline data URL.
+fn store_user_media_files(state: &ApplicationState, media: Vec<MediaItem>) -> Vec<MediaItem> {
+    let active_account = state.accounts.active_id();
+    let Some(profile_directory) = state.accounts.profile_dir_for(&active_account) else {
+        return media;
+    };
+    let Some(profile_relative) =
+        crate::media::profile_directory_relative(&state.base_dir, &profile_directory)
+    else {
+        return media;
+    };
+    let media_directory = profile_directory.join(MEDIA_DIRECTORY_NAME);
+    media
+        .into_iter()
+        .map(|mut item| {
+            if item.data_url.is_empty() {
+                return item;
+            }
+            match store_media_item_as_file(&media_directory, &profile_relative, &item.data_url) {
+                Some(reference) => {
+                    item.file = Some(reference);
+                    item.data_url.clear();
+                    item
+                }
+                None => item,
+            }
+        })
+        .collect()
+}
+
 /// Record one finished turn in `chat_messages`: the user prompt (with
 /// any uploaded images as media) and the final assistant reply (text +
 /// fresh media). Failures are reported on stderr only; history must never
@@ -1407,6 +1442,42 @@ async fn api_monitor_screenshot(
             let (status, err_type) = screenshot_error_status(&error);
             error_response(status, error.to_string(), err_type)
         }
+    }
+}
+
+/// `GET /api/media/{*path}` — serve one stored media file from the
+/// active account Media directory. Same key as the rest of `/api`, and
+/// the path is canonicalized and confined to that directory, so another
+/// account media and any traversal outside it answer 404. The dashboard
+/// fetches with an `Authorization` header and shows the bytes as a blob
+/// URL; no key ever travels in a query string.
+async fn api_media(
+    State(state): State<ApplicationState>,
+    headers: HeaderMap,
+    AxumPath(requested): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.configuration.bridge_key) {
+        return resp;
+    }
+    let active_account = state.accounts.active_id();
+    let Some(profile_directory) = state.accounts.profile_dir_for(&active_account) else {
+        return error_response(StatusCode::NOT_FOUND, "No media found.", "not_found");
+    };
+    let media_directory = profile_directory.join(MEDIA_DIRECTORY_NAME);
+    let Some(path) = resolve_media_file(&state.base_dir, &media_directory, &requested) else {
+        return error_response(StatusCode::NOT_FOUND, "No media found.", "not_found");
+    };
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, content_type_for_extension(&extension))],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => error_response(StatusCode::NOT_FOUND, "No media found.", "not_found"),
     }
 }
 
@@ -2080,10 +2151,10 @@ async fn chat_completions(
         .map(|attachment| MediaItem {
             media_type: "image".to_string(),
             data_url: attachment.data_url.clone(),
+            file: None,
             alt: Some(attachment.filename.clone()),
         })
         .collect();
-    let (user_media_json, omitted_user) = media_to_json(&user_media);
 
     let snap = state.browser.snapshot().await;
     if snap.start_error.is_some() {
@@ -2100,6 +2171,11 @@ async fn chat_completions(
             "browser_unavailable",
         );
     }
+
+    // Upload bytes are stored as files, like reply media; the inline data
+    // URL stays only when the file could not be written.
+    let user_media = store_user_media_files(&state, user_media);
+    let (user_media_json, omitted_user) = media_to_json(&user_media);
 
     if stream {
         return stream_chat_completions(
@@ -2521,6 +2597,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_endpoint_serves_active_account_files_and_refuses_the_rest() {
+        let directory = tempdir().unwrap();
+        let application = test_application(directory.path());
+        let key = format!("Bearer {TEST_API_KEY}");
+
+        // The seeded default account keeps its profile in `profile/`.
+        let media_directory = directory.path().join("profile").join("Media");
+        std::fs::create_dir_all(&media_directory).unwrap();
+        std::fs::write(media_directory.join("abc123.webp"), b"webp-bytes").unwrap();
+
+        // Without the key: 401.
+        let response = application
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/media/profile/Media/abc123.webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // With the key: bytes plus the extension content type.
+        let response = application
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/media/profile/Media/abc123.webp")
+                    .header("authorization", key.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("image/webp")
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), b"webp-bytes");
+
+        // Traversal out, another account, a missing file, a bare
+        // directory: all 404.
+        for uri in [
+            "/api/media/profile/Media/../bridge.db",
+            "/api/media/profiles/lain/Media/abc123.webp",
+            "/api/media/profile/Media/tidak-ada.webp",
+            "/api/media/profile/Media",
+        ] {
+            let response = application
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", key.clone())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "uri: {uri}");
+        }
+    }
+
+    #[tokio::test]
     async fn login_endpoints_reject_unknown_account_and_empty_session() {
         let directory = tempdir().unwrap();
         let application = test_application(directory.path());
@@ -2904,6 +3050,7 @@ mod tests {
             media: vec![MediaItem {
                 media_type: "image".to_string(),
                 data_url: "data:image/png;base64,AAA=".to_string(),
+                file: None,
                 alt: Some("kucing oranye".to_string()),
             }],
         };

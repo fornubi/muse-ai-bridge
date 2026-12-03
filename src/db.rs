@@ -1124,6 +1124,7 @@ mod tests {
         let (media_json, omitted) = media_to_json(&[MediaItem {
             media_type: "image".to_string(),
             data_url: "data:image/png;base64,AAA=".to_string(),
+            file: None,
             alt: Some("kucing".to_string()),
         }]);
         assert_eq!(omitted, 0);
@@ -1183,6 +1184,7 @@ mod tests {
         let (json, omitted) = media_to_json(&[MediaItem {
             media_type: "image".to_string(),
             data_url: big,
+            file: None,
             alt: Some("besar".to_string()),
         }]);
         assert_eq!(omitted, 1);

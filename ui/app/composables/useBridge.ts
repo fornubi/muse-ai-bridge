@@ -99,12 +99,13 @@ export interface BridgeReplyTo {
 
 export type BridgeMessage = UIMessage & { createdAt?: string, replyTo?: BridgeReplyTo }
 
-/// One media item from the bridge (`choices[0].message.media`): the bytes
-/// arrive as a data URL because muse.ai only serves generated media as
-/// in-page `blob:` URLs.
+/// One media item from the bridge (`choices[0].message.media`): new rows
+/// reference a stored file (`file`, served by `GET /api/media/...`);
+/// old rows keep their inline data URL. Either form renders.
 export interface BridgeMedia {
   type: 'image' | 'audio' | 'video'
-  data_url: string
+  data_url?: string
+  file?: string
   alt?: string
 }
 
@@ -158,22 +159,69 @@ export function newBridgeMessageWithParts(role: 'user' | 'assistant', parts: UIM
   }
 }
 
+function mediaTypeForExtension(ext: string): string {
+  switch (ext) {
+    case 'png': return 'image/png'
+    case 'jpg': case 'jpeg': return 'image/jpeg'
+    case 'webp': return 'image/webp'
+    case 'gif': return 'image/gif'
+    case 'avif': return 'image/avif'
+    case 'bmp': return 'image/bmp'
+    case 'svg': return 'image/svg+xml'
+    case 'mp3': return 'audio/mpeg'
+    case 'wav': return 'audio/wav'
+    case 'ogg': return 'audio/ogg'
+    case 'm4a': return 'audio/mp4'
+    case 'mp4': return 'video/mp4'
+    case 'webm': return 'video/webm'
+    case 'mov': return 'video/quicktime'
+    default: return 'application/octet-stream'
+  }
+}
+
 function mediaTypeOf(item: BridgeMedia): string {
-  const m = /^data:([^;,]+)/.exec(item.data_url)
-  if (m?.[1]) return m[1]
+  if (item.data_url) {
+    const m = /^data:([^;,]+)/.exec(item.data_url)
+    if (m?.[1]) return m[1]
+  }
+  if (item.file) {
+    const ext = item.file.split('.').pop()?.toLowerCase() ?? ''
+    return mediaTypeForExtension(ext)
+  }
   return item.type === 'image' ? 'image/png' : item.type === 'audio' ? 'audio/mpeg' : 'video/mp4'
 }
 
-/// Map bridge media to standard `ai` file parts (data URL as `url`).
-/// Items with an empty data URL are oversize placeholders the server kept
-/// instead of silently dropping (see `omitted_reason`); they render nothing.
+/// Prefix marking a `FileUIPart` URL that is a stored media reference,
+/// not a usable src: `MessageMedia` fetches it through `/api/media/`
+/// and swaps in a blob URL. The pseudo-URL stays stable, so a live
+/// message and its history twin still dedupe by parts.
+export const MEDIA_URL_PREFIX = 'bridge-media:'
+
+/// Map bridge media to standard `ai` file parts. File references become
+/// a stable pseudo-URL (resolved by `MessageMedia`); data URLs pass
+/// through as before. Items with neither are oversize placeholders the
+/// server kept instead of silently dropping (see `omitted_reason`); they
+/// render nothing.
 export function bridgeMediaToParts(media: BridgeMedia[]): FileUIPart[] {
-  return media.filter(media_item => media_item.data_url).map(media_item => ({
+  return media.filter(media_item => media_item.data_url || media_item.file).map(media_item => ({
     type: 'file',
     mediaType: mediaTypeOf(media_item),
-    url: media_item.data_url,
+    url: media_item.file ? `${MEDIA_URL_PREFIX}${media_item.file}` : (media_item.data_url ?? ''),
     filename: media_item.alt
   }))
+}
+
+/// Fetch one stored media file as a blob URL. The key travels in the
+/// `Authorization` header, never in the URL — raw fetch, not
+/// `bridgeFetch`, which only parses JSON.
+export async function fetchMediaObjectUrl(file: string): Promise<string> {
+  const { key } = useBridgeKey()
+  const path = file.split('/').map(segment => encodeURIComponent(segment)).join('/')
+  const response = await fetch(`/api/media/${path}`, {
+    headers: { Authorization: `Bearer ${key.value}` }
+  })
+  if (!response.ok) throw new Error(`Media tidak ditemukan (HTTP ${response.status})`)
+  return URL.createObjectURL(await response.blob())
 }
 
 /// Map picked user attachments to standard `ai` file parts (for the local

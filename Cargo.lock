@@ -970,6 +970,7 @@ name = "muse-bridge"
 version = "4.0.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chromiumoxide",
  "chrono",
  "clap",

@@ -6,6 +6,7 @@ description = "Local OpenAI-compatible bridge for muse.ai side chats, driven thr
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chromiumoxide = "0.9"
 clap = { version = "4", features = ["derive"] }

@@ -43,17 +43,42 @@ pub struct ProbeReport {
 
 /// One media item from a fresh muse.ai reply, carried as a data URL because
 /// muse.ai serves generated media only as in-page `blob:` URLs (no public
-/// https URL exists to hotlink or download server-side).
+/// https URL exists to hotlink or download server-side). Once stored, the
+/// bytes live as a file under the account Media directory and `file` holds
+/// its reference (`profiles/<account>/Media/<uuid>.<ext>`); `data_url` is
+/// then empty. Old rows keep their inline data URL and still render.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaItem {
     /// `"image"`, `"audio"` or `"video"`.
     #[serde(rename = "type")]
     pub media_type: String,
-    /// `data:<mime>;base64,...` (mime taken from the blob).
+    /// `data:<mime>;base64,...` (mime taken from the blob). Empty once
+    /// the bytes are stored as a file (see `file`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data_url: String,
+    /// Stored file reference, relative to the bridge base dir. Absent for
+    /// legacy inline items and when file storage failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// Title/alt text when the page provides one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alt: Option<String>,
+}
+
+/// One full-size image fetched through the viewer, as returned by
+/// `VIEWER_FULL_SIZE_JAVASCRIPT`. `data_url` is present only when the
+/// viewer image is strictly larger than the preview blob. `viewer_src`
+/// and `preview_src` identify the viewer image for the close check.
+#[derive(Debug, Clone, Deserialize)]
+struct FullSizeImage {
+    #[serde(default)]
+    data_url: Option<String>,
+    #[serde(default)]
+    byte_size: usize,
+    #[serde(default)]
+    viewer_src: Option<String>,
+    #[serde(default)]
+    preview_src: Option<String>,
 }
 
 /// What one `ask()` turn returns: the reply text plus any fresh media.
@@ -236,6 +261,115 @@ async (selector, known) => {
     }
   }
   return out.slice(0, 8);
+}
+"#;
+
+/// One full-size image through the viewer: the chat only renders a small
+/// preview blob (~500px), so open the viewer with the image's "Open
+/// generated image" button and fetch the largest image that appears there.
+/// Returns `{ data_url, byte_size, viewer_src }`, or `null` when the button
+/// is missing or the viewer shows nothing larger than the preview. The
+/// viewer is left open; the caller must close it with
+/// `CLOSE_VIEWER_JAVASCRIPT` right after. `known` holds blob URLs seen
+/// before this turn, so page icons are never mistaken for viewer images.
+/// `wantedIndex` picks which same-title button to open, so two generated
+/// images sharing a title still upgrade in order.
+const VIEWER_FULL_SIZE_JAVASCRIPT: &str = r#"
+async (selector, known, wantedAlt, wantedIndex) => {
+  const knownSet = new Set(known || []);
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const toDataUrl = async (blob) => {
+    return await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(new Error('read blob failed'));
+      r.readAsDataURL(blob);
+    });
+  };
+  const cleanAlt = (label) => (label || '').replace(/^Open generated image\s*/i, '').trim();
+  const users = Array.from(document.querySelectorAll("[data-message-role='user']"));
+  const lastUser = users.length ? users[users.length - 1] : null;
+  const isFreshRoot = (root) => {
+    if (!lastUser) return true;
+    const pos = lastUser.compareDocumentPosition(root);
+    return !!(pos & Node.DOCUMENT_POSITION_FOLLOWING);
+  };
+  const roots = Array.from(document.querySelectorAll(selector)).filter(isFreshRoot);
+  const matches = [];
+  for (const root of roots) {
+    for (const candidate of root.querySelectorAll('button[aria-label^="Open generated image"]')) {
+      if (cleanAlt(candidate.getAttribute('aria-label')) === wantedAlt) matches.push(candidate);
+    }
+  }
+  const button = matches[wantedIndex] || null;
+  if (!button) return null;
+  const previewImg = button.querySelector('img[src^="blob:"]');
+  const previewSrc = previewImg ? previewImg.getAttribute('src') : null;
+  let baselineBytes = 0;
+  try {
+    if (previewSrc) {
+      const previewBlob = await fetch(previewSrc).then((response) => response.blob());
+      baselineBytes = previewBlob ? previewBlob.size : 0;
+    }
+  } catch (e) { /* baseline stays 0; the size check below still guards */ }
+  const beforeSrcs = new Set(Array.from(document.querySelectorAll('img[src]')).map((img) => img.getAttribute('src')));
+  button.click();
+  const deadline = Date.now() + 3000;
+  let candidates = [];
+  while (Date.now() < deadline) {
+    const fresh = Array.from(document.querySelectorAll('img[src]'))
+      .map((img) => img.getAttribute('src'))
+      .filter((src) => src && !beforeSrcs.has(src) && !knownSet.has(src) && (src.startsWith('blob:') || src.startsWith('https://')));
+    if (fresh.length) { candidates = fresh; break; }
+    await sleep(250);
+  }
+  let best = null;
+  for (const src of candidates) {
+    try {
+      const blob = await fetch(src).then((response) => response.blob());
+      if (!blob || blob.size === 0 || blob.size > 20 * 1024 * 1024) continue;
+      if (!best || blob.size > best.size) best = { size: blob.size, blob: blob, src: src };
+    } catch (e) { /* unreadable candidate: skip */ }
+  }
+  if (!best || best.size <= baselineBytes) {
+    return { data_url: null, byte_size: 0, viewer_src: best ? best.src : null, preview_src: previewSrc };
+  }
+  return { data_url: await toDataUrl(best.blob), byte_size: best.size, viewer_src: best.src, preview_src: previewSrc };
+}
+"#;
+
+/// Close the media viewer opened by `VIEWER_FULL_SIZE_JAVASCRIPT`:
+/// Escape first, then the dialog close button when one is present.
+/// Returns whether no viewer image is left on screen. `viewerSrc` is the
+/// viewer image src when one was captured (else null); `previewSrc` is the
+/// preview blob src, because a viewer showing the same blob is detected by
+/// an extra copy of it outside the message list. `known` holds blob URLs
+/// seen before the turn, so page icons are never mistaken for the viewer.
+const CLOSE_VIEWER_JAVASCRIPT: &str = r#"
+async (viewerSrc, previewSrc, known) => {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const knownSet = new Set(known || []);
+  const viewerStillOpen = () => {
+    for (const img of document.querySelectorAll('img[src]')) {
+      const src = img.getAttribute('src');
+      if (img.closest("[data-message-role='assistant'], [data-message-role='user']")) continue;
+      if (viewerSrc && src === viewerSrc) return true;
+      if (previewSrc && src === previewSrc) return true;
+      if (!viewerSrc && !previewSrc && (src.startsWith('blob:') || src.startsWith('https://')) && !knownSet.has(src) && img.naturalWidth > 100) return true;
+    }
+    return false;
+  };
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true, cancelable: true }));
+  await sleep(400);
+  if (viewerStillOpen()) {
+    const closeButton = document.querySelector("[role='dialog'] button[aria-label*='close' i], [role='dialog'] button[aria-label*='tutup' i]");
+    if (closeButton) {
+      closeButton.click();
+      await sleep(400);
+    }
+  }
+  return !viewerStillOpen();
 }
 "#;
 
@@ -638,6 +772,170 @@ impl MuseBrowser {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         last
+    }
+
+    /// Evaluate an async in-page function and parse its JSON value.
+    /// Best-effort: any failure returns `None` and is logged, never raised.
+    async fn evaluate_json<T>(&self, expression: String) -> Option<T>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let params = match EvaluateParams::builder()
+            .expression(expression)
+            .await_promise(true)
+            .return_by_value(true)
+            .build()
+        {
+            Ok(params) => params,
+            Err(error) => {
+                eprintln!("evaluate_json: cannot build evaluate params: {error}");
+                return None;
+            }
+        };
+        let Ok(page) = self.page() else {
+            return None;
+        };
+        match page.evaluate(params).await {
+            Ok(response) => response.into_value::<T>().ok(),
+            Err(error) => {
+                eprintln!("evaluate_json: evaluate failed: {error}");
+                None
+            }
+        }
+    }
+
+    /// Replace a preview with a full-size viewer image when the viewer blob
+    /// is strictly larger (decoded bytes); otherwise keep the preview.
+    fn apply_full_size_image(preview: MediaItem, full_size: FullSizeImage) -> MediaItem {
+        let Some(data_url) = full_size.data_url else {
+            return preview;
+        };
+        if full_size.byte_size <= crate::media::decoded_size_of_data_url(&preview.data_url) {
+            return preview;
+        }
+        MediaItem {
+            data_url,
+            ..preview
+        }
+    }
+
+    /// Fetch one preview image at full size through the viewer, then close
+    /// the viewer. The close is attempted even when nothing larger was
+    /// found, so the page always returns to its normal state.
+    async fn fetch_full_size_image(
+        &self,
+        reply_selector: &str,
+        before_media: &HashSet<String>,
+        preview: &MediaItem,
+        occurrence: usize,
+    ) -> MediaItem {
+        let Some(alt) = preview.alt.clone() else {
+            return preview.clone();
+        };
+        let selector_json = serde_json::to_string(reply_selector).unwrap();
+        let known_json = serde_json::to_string(&before_media.iter().collect::<Vec<_>>()).unwrap();
+        let alt_json = serde_json::to_string(&alt).unwrap();
+        let expression = format!(
+            "({VIEWER_FULL_SIZE_JAVASCRIPT})({selector_json}, {known_json}, {alt_json}, {occurrence})"
+        );
+        let found: Option<FullSizeImage> = self.evaluate_json(expression).await;
+        let viewer_src = found.as_ref().and_then(|image| image.viewer_src.clone());
+        let preview_src = found.as_ref().and_then(|image| image.preview_src.clone());
+        let close_expression = format!(
+            "({CLOSE_VIEWER_JAVASCRIPT})({}, {}, {known_json})",
+            serde_json::to_string(&viewer_src).unwrap(),
+            serde_json::to_string(&preview_src).unwrap(),
+        );
+        let mut closed = self
+            .evaluate_json::<bool>(close_expression.clone())
+            .await
+            .unwrap_or(false);
+        if !closed {
+            closed = self
+                .evaluate_json::<bool>(close_expression)
+                .await
+                .unwrap_or(false);
+        }
+        if !closed {
+            eprintln!("viewer: could not confirm the media viewer closed for image '{alt}'");
+        }
+        match found {
+            Some(image) => Self::apply_full_size_image(preview.clone(), image),
+            None => preview.clone(),
+        }
+    }
+
+    /// One-shot viewer pass over the settled preview media: for each fresh
+    /// image, fetch its full-size version through the viewer. Runs once per
+    /// turn, after `reply_media` settles — never inside the polling loop.
+    /// Best-effort: any failure keeps the preview and never loses the text.
+    async fn capture_full_size_media(
+        &self,
+        reply_selector: &str,
+        before_media: &HashSet<String>,
+        previews: Vec<MediaItem>,
+    ) -> Vec<MediaItem> {
+        let mut upgraded = Vec::with_capacity(previews.len());
+        let mut seen_titles: Vec<Option<String>> = Vec::new();
+        for preview in previews {
+            if preview.media_type == "image" && !preview.data_url.is_empty() {
+                // Same-title images upgrade in order: the occurrence counts
+                // earlier previews sharing this title.
+                let occurrence = seen_titles
+                    .iter()
+                    .filter(|title| **title == preview.alt)
+                    .count();
+                seen_titles.push(preview.alt.clone());
+                upgraded.push(
+                    self.fetch_full_size_image(reply_selector, before_media, &preview, occurrence)
+                        .await,
+                );
+            } else {
+                upgraded.push(preview);
+            }
+        }
+        upgraded
+    }
+
+    /// Store settled media bytes as files under the account Media directory.
+    /// Each item keeps its inline data URL when storage fails, so a disk
+    /// problem never loses the reply media.
+    fn store_media_files(&self, media: Vec<MediaItem>) -> Vec<MediaItem> {
+        let Some(profile_relative) = crate::media::profile_directory_relative(
+            &self.base_dir,
+            &self.configuration.profile_dir,
+        ) else {
+            return media;
+        };
+        let media_directory = self
+            .configuration
+            .profile_dir
+            .join(crate::media::MEDIA_DIRECTORY_NAME);
+        media
+            .into_iter()
+            .map(|mut item| {
+                if item.data_url.is_empty() {
+                    return item;
+                }
+                match crate::media::store_media_item_as_file(
+                    &media_directory,
+                    &profile_relative,
+                    &item.data_url,
+                ) {
+                    Some(reference) => {
+                        item.file = Some(reference);
+                        item.data_url.clear();
+                        item
+                    }
+                    None => {
+                        eprintln!(
+                            "media: could not store media item as a file, keeping inline data URL"
+                        );
+                        item
+                    }
+                }
+            })
+            .collect()
     }
 
     /// Put user files into the composer's hidden file input. Returns how
@@ -1053,7 +1351,14 @@ Check the new_chat selector on the Config page, then probe."
         // Media only exists as blob: URLs in the page; fetch it in-page
         // right now, while the reply is still alive (reply_media polls
         // until the set is stable, so late or upgrading images are caught).
+        // The viewer pass then upgrades each preview to its full-size
+        // image, and the bytes are stored as files under the account
+        // Media directory instead of inline base64.
         let media = self.reply_media(reply_selector, &before_media).await;
+        let media = self
+            .capture_full_size_media(reply_selector, &before_media, media)
+            .await;
+        let media = self.store_media_files(media);
 
         Ok(AskReply { text: last, media })
     }
@@ -1360,18 +1665,84 @@ mod tests {
         let item = MediaItem {
             media_type: "image".to_string(),
             data_url: "data:image/png;base64,iVBORw0KGgo=".to_string(),
+            file: None,
             alt: Some("kucing oranye".to_string()),
         };
         let json = serde_json::to_value(&item).unwrap();
         assert_eq!(json["type"], "image");
         assert_eq!(json["data_url"], "data:image/png;base64,iVBORw0KGgo=");
         assert_eq!(json["alt"], "kucing oranye");
+        assert!(json.get("file").is_none());
         // Round-trip from the shape the in-page JS returns (alt absent).
         let back: MediaItem =
             serde_json::from_str(r#"{"type":"audio","data_url":"data:audio/mp3;base64,AAA="}"#)
                 .unwrap();
         assert_eq!(back.media_type, "audio");
         assert_eq!(back.alt, None);
+        assert_eq!(back.file, None);
+    }
+
+    #[test]
+    fn media_item_with_file_reference_omits_the_inline_data_url() {
+        let item = MediaItem {
+            media_type: "image".to_string(),
+            data_url: String::new(),
+            file: Some("profiles/tes/Media/abc123.webp".to_string()),
+            alt: Some("nenek membawa kayu".to_string()),
+        };
+        let json = serde_json::to_value(&item).unwrap();
+        assert_eq!(json["file"], "profiles/tes/Media/abc123.webp");
+        assert!(json.get("data_url").is_none());
+        // Legacy rows (data URL only) still parse, with no file.
+        let legacy: MediaItem = serde_json::from_str(
+            r#"{"type":"image","data_url":"data:image/png;base64,AAA=","alt":"lama"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.data_url, "data:image/png;base64,AAA=");
+        assert_eq!(legacy.file, None);
+    }
+
+    fn preview_media_item(data_url: &str) -> MediaItem {
+        MediaItem {
+            media_type: "image".to_string(),
+            data_url: data_url.to_string(),
+            file: None,
+            alt: Some("nenek membawa kayu".to_string()),
+        }
+    }
+
+    fn full_size_image(data_url: Option<&str>, byte_size: usize) -> FullSizeImage {
+        FullSizeImage {
+            data_url: data_url.map(str::to_string),
+            byte_size,
+            viewer_src: None,
+            preview_src: None,
+        }
+    }
+
+    #[test]
+    fn full_size_image_replaces_the_preview_only_when_strictly_larger() {
+        let preview = preview_media_item("data:image/png;base64,AAA=");
+        let larger = MuseBrowser::apply_full_size_image(
+            preview.clone(),
+            full_size_image(Some("data:image/png;base64,AAAAAA=="), 4),
+        );
+        assert_eq!(larger.data_url, "data:image/png;base64,AAAAAA==");
+        // Same size: keep the preview.
+        let same = MuseBrowser::apply_full_size_image(
+            preview.clone(),
+            full_size_image(Some("data:image/png;base64,BBBB"), 2),
+        );
+        assert_eq!(same.data_url, preview.data_url);
+        // Smaller: keep the preview.
+        let smaller = MuseBrowser::apply_full_size_image(
+            preview.clone(),
+            full_size_image(Some("data:image/png;base64,AA=="), 1),
+        );
+        assert_eq!(smaller.data_url, preview.data_url);
+        // No viewer image: keep the preview.
+        let missing = MuseBrowser::apply_full_size_image(preview.clone(), full_size_image(None, 0));
+        assert_eq!(missing.data_url, preview.data_url);
     }
 
     #[test]
