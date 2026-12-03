@@ -200,6 +200,10 @@ pub fn build_router(state: ApplicationState) -> Router {
         .route("/health", get(health))
         .route("/ai/models", get(list_models))
         .route("/ai/chat/completions", post(chat_completions))
+        // Bare POST /ai is chat completions too: some clients (VS Code
+        // custom endpoint) use the configured URL verbatim as the full
+        // endpoint and never append /chat/completions.
+        .route("/ai", post(chat_completions))
         // Legacy aliases: OpenAI clients expect /v1 paths.
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
@@ -2658,6 +2662,27 @@ mod tests {
         );
         // The media field is always present (empty when there is no media).
         assert_eq!(json["choices"][0]["message"]["media"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn bare_ai_post_serves_chat_completions() {
+        let directory = tempdir().unwrap();
+        let application = test_application(directory.path());
+        let response = application
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ai")
+                    .header("authorization", format!("Bearer {TEST_API_KEY}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"project": "pong", "messages": [{"role": "user", "content": "Halo"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]
