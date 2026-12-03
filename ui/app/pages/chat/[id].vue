@@ -254,7 +254,7 @@ onMounted(async () => {
               <div class="flex items-center gap-1.5">
                 <ChatIndicator />
 
-                <UChatShimmer text="Muse sedang menjawab..." class="text-sm" />
+                <UChatShimmer text="Ai sedang menjawab..." class="text-sm" />
               </div>
             </template>
 
@@ -283,7 +283,7 @@ onMounted(async () => {
               <div v-if="replyTo" class="flex items-start gap-2 rounded-lg bg-accented/60 px-3 py-2 text-xs">
                 <UIcon name="i-lucide-reply" class="size-4 shrink-0 mt-0.5 text-muted" />
                 <div class="min-w-0 flex-1">
-                  <p class="font-medium text-highlighted">Membalas {{ replyTo.role === 'assistant' ? 'Muse' : 'Anda' }}</p>
+                  <p class="font-medium text-highlighted">Membalas {{ replyTo.role === 'assistant' ? 'Ai' : 'Anda' }}</p>
                   <p class="text-muted line-clamp-2 whitespace-pre-wrap break-words">{{ replyTo.text }}</p>
                 </div>
                 <UButton icon="i-lucide-x" color="neutral" variant="ghost" size="xs" aria-label="Batalkan balasan" @click="replyTo = null" />

@@ -25,7 +25,7 @@ function fileParts(message: UIMessage): FileUIPart[] {
 
 <template>
   <div v-if="message.replyTo" class="mb-1.5 border-l-2 border-primary/60 pl-2 text-xs text-muted">
-    <span class="font-medium text-highlighted">{{ message.replyTo.role === 'assistant' ? 'Muse' : 'Anda' }}</span>
+    <span class="font-medium text-highlighted">{{ message.replyTo.role === 'assistant' ? 'Ai' : 'Anda' }}</span>
     <p class="line-clamp-2 whitespace-pre-wrap break-words">{{ message.replyTo.text }}</p>
   </div>
   <template v-if="message.role === 'assistant'">
