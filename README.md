@@ -14,6 +14,7 @@ your app / SDK / UI ──► http://127.0.0.1:8787/ai ──► browser (your m
 ## Requirements
 
 - Rust toolchain (cargo 1.85+, edition 2024)
+- Node.js 20+ and pnpm (only to build the dashboard UI in `ui/`)
 - A Chromium or Chrome browser the bridge can launch
 
 Build once (PowerShell):
@@ -49,6 +50,86 @@ The binary is `target\release\muse-bridge.exe`. The examples below use
    cargo run -- serve
    ```
 
+## Development
+
+Run the backend and the UI dev server in two terminals. The UI dev server
+proxies `/api` and `/ai` to the bridge, so the dashboard talks to the same
+server:
+
+```powershell
+# Terminal 1: bridge (http://127.0.0.1:8787/)
+cargo run -- serve
+```
+
+```powershell
+# Terminal 2: dashboard dev server (http://localhost:3000/)
+cd ui
+pnpm install
+pnpm dev
+```
+
+Useful checks while developing:
+
+```powershell
+cargo test            # Rust tests (fake browser, no muse.ai account needed)
+cd ui; pnpm typecheck
+```
+
+`cargo run -- serve` rebuilds the backend on every start; `pnpm dev`
+hot-reloads the UI. The bridge serves the last generated UI from
+`ui/.output/public` when the dev server is not running.
+
+## Production
+
+The release binary is self-contained except for its data and the built UI:
+it reads `.env`, `bridge.db`, and the browser profiles from the folder it is
+started in, and serves the dashboard from `ui/.output/public`. **Always start
+it from the project root** — the working directory is where it looks for all
+of these.
+
+```powershell
+# 1. Build the dashboard UI (once per UI change)
+cd ui
+pnpm install
+pnpm generate
+cd ..
+
+# 2. Build the release binary (once per Rust change)
+cargo build --release
+
+# 3. Run it from the project root
+.\target\release\muse-bridge.exe serve
+```
+
+Open http://127.0.0.1:8787/. The server prints the active account on start
+(`Active account: syifarahmat.id (...)`) — that account owns the browser
+while the server runs.
+
+Restart the server to pick up a new binary, a rebuilt UI, or a `.env`
+change. Settings changed on the Config page are stored in `bridge.db`; the
+browser path takes effect on restart. To stop the server, press `Ctrl+C` in
+its terminal, or:
+
+```powershell
+taskkill /IM muse-bridge.exe
+```
+
+If the browser profile is locked after a forced stop, close the leftover
+Edge processes whose command line mentions the project folder before
+starting again.
+
+There is no built-in service or daemon mode: keep the terminal open, or
+start the binary at logon with Windows Task Scheduler (program
+`D:\Projects\Rust\MuseAIBridge\target\release\muse-bridge.exe`,
+arguments `serve`, "Start in" `D:\Projects\Rust\MuseAIBridge`).
+
+Update procedure: `git pull`, rebuild the UI (`pnpm generate`) and the
+binary (`cargo build --release`), then restart the server.
+
+The server binds `127.0.0.1` by default: it is reachable only from this
+machine. Keep it that way — the bridge key is the only authentication, and
+the bridge can read and write files under `FILES_ROOT`.
+
 ## Use it
 
 ```bash
@@ -68,7 +149,7 @@ r = client.chat.completions.create(model="muse", messages=[{"role": "user", "con
 print(r.choices[0].message.content)
 ```
 
-For GUI tools, use Base URL `http://127.0.0.1:8787/ai`, the bridge key as the API key, and model `muse`. (The legacy `/v1` base URL still works as an alias.)
+For GUI tools, use Base URL `http://127.0.0.1:8787/ai`, the bridge key as the API key, and model `muse`. (The legacy `/v1` base URL still works as an alias.) Model `muse` chats in the `default` project; `muse:<project>` (for example `muse:Demo`) chats in that project. Clients that use the configured URL verbatim instead of appending `/chat/completions` (VS Code custom endpoint) need the full `http://127.0.0.1:8787/ai/chat/completions`, or the bare `http://127.0.0.1:8787/ai`, which is the same handler.
 
 ## Dashboard UI
 
@@ -91,7 +172,8 @@ answers 503 with build instructions. The bridge key is set on the Config page an
 | Route | Auth | Notes |
 | --- | --- | --- |
 | `POST /ai/chat/completions` | Bearer | Supports `stream: true`. Streaming sends one `chat.completion.chunk` per partial reply text while muse.ai types (delta = fresh suffix), then a final chunk with the complete settled text + fresh media and `finish_reason: "stop"`, then `[DONE]`. The final chunk's `delta.content` is the full text: replace, don't append, because the page text can be revised mid-stream. Tool rounds (file-tool turns) are never streamed, only the final user-facing reply. A failure mid-stream arrives as an `{"error": {"message", "type"}}` event followed by `[DONE]`. |
-| `GET /v1/models` | Bearer | Lists the configured model name, plus `muse:<project>` per project. |
+| `POST /ai` | Bearer | Bare chat-completions endpoint (same handler as `/ai/chat/completions`): for clients that use the configured URL verbatim instead of appending `/chat/completions`. |
+| `GET /ai/models` | Bearer | Lists the configured model name, plus `muse:<project>` per project. (`/v1/models` is the same.) |
 | `GET /health` | none | Reports whether the browser started. |
 | `GET /` | none | Dashboard: status, logs, projects, selectors, probe. |
 
@@ -99,7 +181,7 @@ Management API (all Bearer): `GET /api/status`, `GET /api/logs`,
 `GET /api/projects`, `PUT /api/projects/{id}`, `DELETE /api/projects/{id}`,
 `GET /api/projects/{id}/messages?limit=N`, `GET /api/config`,
 `PUT /api/selectors`, `POST /api/probe`,
-`GET /api/accounts`, `POST /api/accounts`, `POST /api/accounts/{id}/switch`,
+`GET /api/accounts`, `POST /api/accounts`, `DELETE /api/accounts/{id}`, `POST /api/accounts/{id}/switch`,
 `POST /api/accounts/{id}/login/start`, `POST /api/accounts/{id}/login/finish`,
 `POST /api/accounts/{id}/login/cancel`,
 `GET /api/monitor/screenshot`.
@@ -155,17 +237,8 @@ for the new account. The CLI way still works:
 `PROFILE_DIR=profiles/<id> cargo run -- login`.
 
 Accounts live in the `accounts` table of `bridge.db` (the old
-`accounts.json` was imported once on first start):
-
-```json
-{
-  "active": "default",
-  "accounts": {
-    "default": { "name": "Default", "profile_dir": "profile" },
-    "pribadi": { "name": "Pribadi", "profile_dir": "profiles/pribadi" }
-  }
-}
-```
+`accounts.json` was imported once on first start). For example, `default`
+uses `profile/` and a second account `pribadi` uses `profiles/pribadi/`.
 
 The `default` account uses the existing `profile/` folder, so the current
 login keeps working with no migration. New accounts use `profiles/<id>/`.
@@ -218,7 +291,9 @@ The muse.ai chat markup is not public, so the defaults in `src/config.rs` are gu
 
 Run `cargo run -- probe`. It saves `probe.html` and prints how many elements
 each selector matches. If `input` or `reply` shows 0, find the real markup in
-`probe.html` and put the correct selector in `selectors.json`:
+`probe.html` and update the selector on the Config page (or `PUT /api/selectors`).
+Selectors live in `bridge.db`; `selectors.json` is only read once on first start
+as the seed. The `PUT /api/selectors` body has the same shape:
 
 ```json
 {
@@ -261,7 +336,7 @@ Set `FILES_ROOT` once to the folder that holds all your projects (e.g. `D:\Proje
 Each project id maps to a subfolder of it:
 
 - Requests without a project name (`default`) use `D:\Project\General`. It is a dedicated folder,
-  so untagged requests never reach your other projects. The `default` mapping is stored in `projects.json`.
+  so untagged requests never reach your other projects. The `default` mapping is stored in `bridge.db`.
 - Any other project id defaults to a folder with that name (`D:\Project\<id>`). Set a different one
   in the dashboard if needed.
 - Set another folder with the dashboard **Projects** page, or:
@@ -304,7 +379,7 @@ bridge at folders you are comfortable sharing that way.
 | `HEADLESS` | `1` | Set to `0` to watch the browser. |
 | `REPLY_TIMEOUT` | `180` | Seconds to wait for a reply to start. |
 | `SETTLE_SECONDS` | `2.5` | Seconds of unchanged text before a reply counts as done. |
-| `PROFILE_DIR` | `profile` | Browser profile for `login` / `probe`. `serve` follows the active account in `accounts.json` instead. |
+| `PROFILE_DIR` | `profile` | Browser profile for `login` / `probe`. `serve` follows the active account in `bridge.db` instead. |
 | `BROWSER_PATH` | empty (auto-detect) | Path to the browser executable (Chrome, Brave, or Edge). Empty means auto-detection. Takes effect on restart; switching browsers means logging in again once in the new browser's profile. |
 
 ## Test
