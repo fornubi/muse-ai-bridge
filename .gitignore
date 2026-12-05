@@ -5,7 +5,18 @@ probe.html
 selectors.json
 projects.json
 projects.tmp
-__pycache__/
-*.pyc
+target/
 
 test_*
+ui/node_modules/
+ui/.output/
+ui/.nuxt/
+bridge.db
+bridge.db-wal
+bridge.db-shm
+profiles/
+accounts.json
+probe_*.html
+probe_*.json
+serve.log
+serve-sqlite.log
